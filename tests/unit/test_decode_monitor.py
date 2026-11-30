@@ -12,7 +12,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RESERVOIR_PATH = REPO_ROOT / "reservoarr.py"
 
-CONCEAL = "[h264 @ 0x1] concealing 1620 DC, 1620 AC, 1620 MV errors in P frame\n"
+FRAME = "[vist#0:0/h264 @ 0x1] [dec:h264 @ 0x2] corrupt decoded frame\n"
+CONCEAL = "[h264 @ 0x1] concealing 1620 DC, 1620 AC, 1620 MV errors in P frame\n"   # info-level: never seen
 MB = "[h264 @ 0x1] error while decoding MB 33 21, bytestream -7\n"
 
 
@@ -80,13 +81,13 @@ def test_three_bursts_in_window_fire_once(tmp_path):
     resv = load(tmp_path)
     m = resv.DecodeMonitor(now=0.0)
     t = resv.DECODE_GRACE_S + 1
-    assert m.observe(CONCEAL, t) is None
+    assert m.observe(FRAME, t) is None
     assert m.observe(MB, t + 0.5) is None                             # same burst
-    assert m.observe(CONCEAL, t + 10) is None
-    detail = m.observe(CONCEAL, t + 20)
+    assert m.observe(FRAME, t + 10) is None
+    detail = m.observe(FRAME, t + 20)
     assert detail and detail.startswith("3 bursts in 20s")
     assert m.fired == 1 and m.errors == 4
-    assert m.observe(CONCEAL, t + 30) is None                         # counting restarts after a fire
+    assert m.observe(FRAME, t + 30) is None                         # counting restarts after a fire
 
 
 def test_lines_within_the_gap_are_one_burst(tmp_path):
@@ -94,7 +95,7 @@ def test_lines_within_the_gap_are_one_burst(tmp_path):
     m = resv.DecodeMonitor(now=0.0)
     t = resv.DECODE_GRACE_S + 1
     for i in range(6):
-        assert m.observe(CONCEAL, t + i * 1.5) is None                # 7.5s, each line inside the 2s gap
+        assert m.observe(FRAME, t + i * 1.5) is None                # 7.5s, each line inside the 2s gap
     assert len(m.bursts) == 1 and m.fired == 0
 
 
@@ -114,7 +115,7 @@ def test_bursts_outside_the_window_do_not_add_up(tmp_path):
     m = resv.DecodeMonitor(now=0.0)
     t = resv.DECODE_GRACE_S + 1
     for i in range(10):
-        assert m.observe(CONCEAL, t + i * 31) is None                 # at most 2 per 60s
+        assert m.observe(FRAME, t + i * 31) is None                 # at most 2 per 60s
     assert m.fired == 0
 
 
@@ -126,6 +127,7 @@ def test_grace_and_other_lines_are_ignored(tmp_path):
     t = resv.DECODE_GRACE_S + 1
     for i in range(5):
         assert m.observe("[mpegts @ 0x1] PES packet size mismatch\n", t + i * 3.0) is None
+        assert m.observe(CONCEAL, t + i * 3.0 + 1) is None             # info-level, not part of the rule
     assert m.errors == 0
 
 
@@ -200,7 +202,7 @@ def test_stats_window_logs_raw_error_count_when_nonzero(tmp_path):
     pacer = resv.Pacer(stream.parser, stream.reservoir)
     stream.report(pacer.measure(0), 0.0)
     assert "decoder error lines" not in log_text(tmp_path)
-    stream.decode.observe(CONCEAL, time.monotonic())                  # inside the grace: still raw-counted
+    stream.decode.observe(FRAME, time.monotonic())                  # inside the grace: still raw-counted
     stream.decode.observe(MB, time.monotonic())
     stream.report(pacer.measure(0), 0.0)
     assert "decode monitor: 2 decoder error lines this window" in log_text(tmp_path)
@@ -213,7 +215,7 @@ def test_analyzer_errors_reach_a_would_fire_line_with_context(tmp_path):
     resv.DECODE_CMD = analyzer(
         "import sys, time\n"
         "for _ in range(3):\n"
-        f"    sys.stderr.write({CONCEAL!r}); sys.stderr.flush(); time.sleep(0.1)\n"
+        f"    sys.stderr.write({FRAME!r}); sys.stderr.flush(); time.sleep(0.1)\n"
         "sys.stdin.buffer.read()\n")
     m = resv.DecodeMonitor(context=lambda: "reconnects=2 ccerr=5 sync=0")
     m.quiet_until = 0
@@ -265,7 +267,7 @@ def test_close_stops_a_running_analyzer_quietly(tmp_path):
     assert time.monotonic() - t0 < 5
     assert m.proc.returncode is not None and not m.reader.is_alive()
     m.quiet_until = 0
-    m._line(CONCEAL)                                                  # the decoder flushing a cut-short frame
+    m._line(FRAME)                                                  # the decoder flushing a cut-short frame
     assert m.errors == 0
     text = log_text(tmp_path)
     assert "exited on its own" not in text

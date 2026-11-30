@@ -165,7 +165,10 @@ FFMPEG_CMD = [
 # layer is clean (no CC/sync errors, full rate), which none of the TS-side
 # detectors can see. Off by default: it costs one video decode per channel.
 DECODE_MONITOR = os.getenv("RESV_DECODE_MONITOR", "0") == "1"
-DECODE_ERROR_RE = re.compile(r"concealing \d+ DC|corrupt decoded frame|error while decoding MB")
+# Warning-level lines: the H.264 slice decoder's per-MB error, and the per-frame
+# corrupt flag (H.264, MPEG-2). error_resilience's "concealing N DC ..." is
+# info-level, so it never reaches this analyzer.
+DECODE_ERROR_RE = re.compile(r"corrupt decoded frame|error while decoding MB")
 DECODE_GRACE_S = 20.0                                                 # tune-in: first GOP decodes from mid-stream
 DECODE_BURST_GAP_S = 2.0                                              # error lines closer than this are one burst
 DECODE_BURST_MAX_S = 10.0                                             # ...up to this long: errors that never stop open a new one
@@ -175,8 +178,8 @@ DECODE_DROP_QUIET_S = 5.0                                             # a droppe
 DECODE_QUEUE_CHUNKS = 64
 DECODE_NICE = 10                                                      # the analyzer yields the CPU to ffmpeg and the pacer
 DECODE_CMD = [
-    FFMPEG_BIN, "-hide_banner", "-nostats", "-loglevel", "warning",
-    "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-f", "null", "-",
+    FFMPEG_BIN, "-hide_banner", "-nostats", "-loglevel", "repeat+warning",   # repeat: no "Last message repeated N times"
+    "-threads", "1", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-f", "null", "-",
 ]
 TS_CHANNEL = re.sub(r"[^A-Za-z0-9_-]", "", os.getenv("RESV_TS_CHANNEL", ""))[:64]
 TS_WALLCLOCK = os.getenv("RESV_TS_WALLCLOCK", "1") != "0"             # without a channel: start the output on the wall clock
