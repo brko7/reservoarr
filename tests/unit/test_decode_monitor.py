@@ -123,7 +123,7 @@ def test_grace_and_other_lines_are_ignored(tmp_path):
     resv = load(tmp_path)
     m = resv.DecodeMonitor(now=0.0)
     for i in range(5):
-        assert m.observe(CONCEAL, i * 3.0) is None                    # tune-in, mid-GOP
+        assert m.observe(FRAME, i * 3.0) is None                      # tune-in, mid-GOP
     t = resv.DECODE_GRACE_S + 1
     for i in range(5):
         assert m.observe("[mpegts @ 0x1] PES packet size mismatch\n", t + i * 3.0) is None
