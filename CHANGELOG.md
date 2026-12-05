@@ -2,7 +2,7 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
-## [Unreleased]
+## [6.9.0] — 2026-12-05
 
 New opt-in, log-only `RESV_DECODE_MONITOR=1` ([#64](https://github.com/brko7/reservoarr/issues/64)): a second ffmpeg decodes a copy of the released video and logs `would-fire: decoded picture corruption` after 3 bursts of decoder errors within 60s. With it unset nothing changes.
 
