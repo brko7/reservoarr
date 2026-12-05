@@ -21,13 +21,26 @@ name: registry-pr
 #   Only a classic PAT acting as the brko7 *user* can open a cross-fork PR on a
 #   repo it doesn't own. In the classic-PAT UI the `workflow` scope is nested
 #   under `repo` and force-selects full `repo` (all private repos) — which we
-#   don't want. So this workflow does everything over the GitHub API and NEVER
-#   pushes git refs that carry workflow files: it creates the fork branch ref
-#   directly at the upstream base commit (forks share object storage) and edits
-#   only plugin.json via the Contents API. plugin.json is not a workflow file,
-#   so the token needs only `public_repo` — no `workflow` scope, no private-repo
-#   access. Store it as the REGISTRY_PR_TOKEN repo secret; if it's missing the
+#   don't want. So the PAT only does GitHub API calls: it creates the fork
+#   branch ref at the fork's (just synced) main and edits only plugin.json via
+#   the Contents API. Those carry no workflow change the fork doesn't already
+#   have, so the token needs only `public_repo` — no `workflow` scope, no
+#   private-repo access. (The fork sync below is the one step that does carry
+#   workflow files, and it uses a separate, fork-only credential.) Store it as the REGISTRY_PR_TOKEN repo secret; if it's missing the
 #   job fails loud with instructions.
+#
+# Fork sync — why a deploy key as well:
+#   Creating the fork ref at upstream's head is still a ref update that brings
+#   every upstream commit the fork hasn't seen into it. When those commits
+#   change .github/workflows, GitHub refuses it to a token without `workflow`
+#   scope, and reports it as 404 "needs the repo scope" (v6.5.0, v6.6.0, v6.9.0:
+#   each after upstream changed its workflows; never otherwise). The
+#   merge-upstream API refuses the same way. SSH pushes aren't subject to
+#   OAuth scopes, so a first step fast-forwards the fork's main to upstream's
+#   over SSH with a write deploy key on brko7/Plugins only (secret
+#   REGISTRY_FORK_DEPLOY_KEY). After that every commit is already in the fork
+#   and the API steps below need nothing more than `public_repo`. Actions are
+#   disabled on the fork, so the sync runs none of upstream's workflows there.
 
 on:
   # Primary trigger is the explicit `gh workflow run` dispatch from the final
@@ -67,6 +80,30 @@ jobs:
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
+      - name: Fast-forward the fork's main to upstream (SSH deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.REGISTRY_FORK_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_KEY:-}" ]; then
+            echo "::error::REGISTRY_FORK_DEPLOY_KEY secret is not set. Add an ed25519 key as a write deploy key on $FORK and its private half as this secret. See the header of this workflow for why."
+            exit 1
+          fi
+          key="$RUNNER_TEMP/fork_key"; hosts="$RUNNER_TEMP/known_hosts"
+          trap 'rm -f "$key"' EXIT
+          ( umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key" )
+          # GitHub's published ed25519 host key (api.github.com/meta).
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$hosts' -o StrictHostKeyChecking=yes"
+          git init -q --bare "$RUNNER_TEMP/plugins.git"
+          cd "$RUNNER_TEMP/plugins.git"
+          # Blobless: old blobs are skipped; the push fetches the new ones it
+          # needs from upstream on demand (partial-clone promisor) and sends them.
+          git fetch -q --filter=blob:none "https://github.com/$UPSTREAM.git" main
+          # Not forced: if the fork's main ever diverges, fail loud rather than
+          # overwrite it.
+          git push "git@github.com:$FORK.git" "FETCH_HEAD:refs/heads/main"
+
       - name: Open or refresh the Dispatcharr/Plugins registry PR
         env:
           # The tag comes from the manual input, or from the release run that
@@ -107,11 +144,13 @@ jobs:
             fi
           done
 
-          # Upstream main's current head — our branch will be based on it so the
-          # PR diff is exactly the one-line version bump, regardless of whether
-          # the fork's own main is stale.
-          BASE_SHA=$(gh api "repos/$UPSTREAM/git/ref/heads/main" --jq .object.sha)
-          echo "upstream main base: $BASE_SHA"
+          # Base the branch on the fork's main, which the previous step just
+          # fast-forwarded to upstream's. Not upstream's head re-read here: a
+          # workflow-changing upstream merge in between would bring workflow
+          # files into the fork ref again, and the PAT can't do that. The PR
+          # diff is still the one-line bump; GitHub merges it onto current main.
+          BASE_SHA=$(gh api "repos/$FORK/git/ref/heads/main" --jq .object.sha)
+          echo "fork main base: $BASE_SHA"
 
           # Read the manifest at that base (Contents API). .sha is the blob sha
           # we must pass back on the update; .content is base64 file bytes.
@@ -148,10 +187,9 @@ jobs:
           PY
           NEW_B64=$(base64 -w0 manifest.new)
 
-          # Create (or reset) the fork branch pointing at the upstream base
-          # commit. This is a ref op over the API — no git push — so it never
-          # carries upstream's workflow files and needs no `workflow` scope.
-          # Forks share object storage, so the upstream commit is referenceable.
+          # Create (or reset) the fork branch at the base commit. The base is
+          # already on the fork's main, so this ref op brings in no workflow
+          # change and needs no `workflow` scope.
           if gh api "repos/$FORK/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
             gh api -X PATCH "repos/$FORK/git/refs/heads/$BRANCH" -f sha="$BASE_SHA" -F force=true >/dev/null
           else
