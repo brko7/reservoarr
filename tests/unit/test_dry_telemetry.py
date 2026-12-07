@@ -146,6 +146,6 @@ def test_read_gaps_span_a_reconnect(resv, stream):
 
 def test_stats_line_appends_both_fields(resv, stream):
     pacer = resv.Pacer(stream.parser, stream.reservoir)
-    stream.report(pacer.measure(0), 0.0)
+    stream.report(pacer.measure(0), 0.0, pacer.behind())
     line = Path(resv.LOG_FILE).read_text().strip().splitlines()[-1]
-    assert line.endswith("vholes=0% aholes=0% dry=0.0s maxgap=0.0s")
+    assert line.endswith("vholes=0% aholes=0% dry=0.0s maxgap=0.0s owed=0.0s")

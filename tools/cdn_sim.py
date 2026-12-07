@@ -9,13 +9,17 @@ file over HTTP with the IPTorrents-IPTV delivery shape:
   burst — the per-connection grace the reservoir's pacing depends on)
 - STALLS: windows where the server withholds output while the edge keeps
   advancing; on resume the held backlog flushes at line speed (catch-up burst)
+- FREEZES: windows where the edge itself stops advancing, so the connection
+  resumes at realtime with no backlog (a provider with no catch-up burst);
+  inside a stall window, a freeze shortens the burst by its length
 - optional one-shot forced EOF mid-test (exercises the reconnect path)
 - OUTAGES: windows where connections are dropped and new ones answered HTTP 500
 - optional CC-corruption injection in served packets (exercises detector #5)
 
 Usage:
     cdn_sim.py <capture.ts> <rate_bytes_per_s> [--port N] [--front S] [--pcr]
-               [--stall START:DURATION ...] [--down START:DURATION ...] [--eof-at S]
+               [--stall START:DURATION ...] [--freeze START:DURATION ...]
+               [--down START:DURATION ...] [--eof-at S]
                [--corrupt-from S --corrupt-rate N]
 
 The defaults reproduce the v6.1 e2e shape (12s stall absorbed, 30s trips #4,
@@ -78,6 +82,9 @@ def main():
     # means "active from the first served byte".
     ap.add_argument("--stall", action="append", default=[],
                     help="stall window 'start:duration' on the edge clock (wall time = start - front); repeatable")
+    ap.add_argument("--freeze", action="append", default=[],
+                    help="freeze window 'start:duration' on the edge clock: the edge stops advancing, so output "
+                         "resumes at realtime with no backlog; repeatable")
     ap.add_argument("--down", action="append", default=[],
                     help="outage window 'start:duration' on the edge clock: live connections end, new ones get HTTP 500; repeatable")
     ap.add_argument("--eof-at", type=float, default=0.0,
@@ -94,6 +101,7 @@ def main():
     pcr_offsets, pcr_seconds = pcr_index(data) if args.pcr else ([], [])
     stalls = parse_stalls(args.stall)
     outages = parse_stalls(args.down)
+    freezes = parse_stalls(args.freeze)
     t0 = time.time() - args.front
     eof_done = False
     corrupt_done = 0
@@ -106,8 +114,12 @@ def main():
         k = bisect.bisect_right(pcr_seconds, t)
         return len(data) if k == len(pcr_seconds) else (pcr_offsets[k - 1] if k else 0)
 
+    def produced(t):
+        """Edge-clock time t less the frozen time before it: the content the edge has made."""
+        return t - sum(min(max(t - s, 0.0), d) for s, d in freezes)
+
     def edge():
-        return edge_at(time.time() - t0)
+        return edge_at(produced(time.time() - t0))
 
     def stalled(t):
         return any(s <= t < s + d for s, d in stalls)
@@ -162,7 +174,7 @@ def main():
             if edge() >= len(data):
                 print(f"connect after exhaustion t={time.time() - t0:.0f}s -> empty", flush=True)
                 return
-            pos = edge_at(time.time() - t0 - args.front)
+            pos = edge_at(produced(time.time() - t0) - args.front)
             pos -= pos % 188                                  # packet-aligned start
             print(f"client connect t={time.time() - t0:.0f}s front={(edge() - pos) / 1e6:.1f}MB",
                   flush=True)
@@ -197,7 +209,7 @@ def main():
     http.server.ThreadingHTTPServer.allow_reuse_address = True
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), H)
     print(f"cdn_sim :{args.port} rate={rate:.0f}B/s pcr={args.pcr} capture={len(data) / 1e6:.0f}MB "
-          f"dur={len(data) / rate:.0f}s stalls={stalls} outages={outages} eof_at={args.eof_at} "
+          f"dur={len(data) / rate:.0f}s stalls={stalls} freezes={freezes} outages={outages} eof_at={args.eof_at} "
           f"corrupt_from={args.corrupt_from} corrupt_rate={args.corrupt_rate}",
           flush=True)
     with contextlib.suppress(KeyboardInterrupt):
