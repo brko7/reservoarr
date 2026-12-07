@@ -26,7 +26,7 @@ By participating, you agree to follow this project's [Code of Conduct](CODE_OF_C
 
 ```bash
 just venv       # one-time: create .venv with pytest + ruff + pytest-xdist
-just fixture    # generate fixtures/synth.ts (deterministic, ~2s, needs ffmpeg)
+just fixture    # generate the fixtures/*.ts the tests use (~20s, needs ffmpeg)
 just test       # unit tests (~1s, no ffmpeg)
 just e2e        # synthetic end-to-end (~90s wall-clock with xdist -n auto, needs ffmpeg)
 just all        # lint + unit + e2e

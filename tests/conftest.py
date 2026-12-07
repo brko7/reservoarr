@@ -65,3 +65,12 @@ def vbr_ts():
     if not p.exists():
         pytest.skip(f"{p} not generated; run `just fixture` first")
     return p
+
+
+@pytest.fixture(scope="session")
+def keyframes_ts():
+    """Path to the large-keyframe fixture. Skips if not generated yet."""
+    p = FIXTURES / "keyframes.ts"
+    if not p.exists():
+        pytest.skip(f"{p} not generated; run `just fixture` first")
+    return p

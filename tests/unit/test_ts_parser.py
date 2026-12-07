@@ -294,7 +294,7 @@ def test_content_rate_floor(resv):
 
 
 def test_pcr_marks_sit_at_their_packet_not_at_the_chunk_end(resv):
-    """The pacer trues its charge up to these marks (6.6.0). Keyed on the end
+    """The pacer reads its position off these marks (6.6.0). Keyed on the end
     of the chunk they arrived in, every PCR of a 94KB chunk landed on one
     byte offset: at 1 Mbps the release position moved in 0.75s jumps."""
     p = resv.TsParser()
@@ -305,6 +305,60 @@ def test_pcr_marks_sit_at_their_packet_not_at_the_chunk_end(resv):
     p.feed(filler * 2)                                        # earlier bytes count towards the offset
     p.feed(chunk[:1000])                                      # a split mid-packet keeps the offsets
     p.feed(chunk[1000:])
-    offsets = [o for o, _ in p.cush_marks]
+    offsets = [o for o, _, _ in p.cush_marks]
     assert offsets == [2 * 188 + 4 * 188 * k + 188 for k in range(1, 10)]
     assert p.cushion_s(offsets[4]) == pytest.approx(0.04 * 4)
+
+
+def test_the_pacing_clock_is_read_between_the_marks(resv):
+    """A keyframe's bytes are spread over the time up to the next PCR."""
+    p = resv.TsParser()
+    filler = _ts_packet(pid=0x101)
+    for k, size in enumerate([4] * 50 + [20, 4]):
+        p.feed(_ts_packet(pid=0x100, cc=k & 0xF, adaptation=True, pcr_base=90000 + 3600 * k) + filler * (size - 1))
+    marks = [o for o, _, _ in p.cush_marks]
+
+    def pace(offset):
+        return p.positions(offset)[1]
+
+    assert pace(marks[0] - 1) is None                      # before the first mark
+    assert pace(marks[0]) is None                          # under 1.5s of content: no content rate yet
+    start = pace(marks[-3])
+    assert pace(marks[-2]) - start == pytest.approx(0.04)
+    assert pace(marks[-2] + 5 * 188) - start == pytest.approx(0.05)
+    assert pace(marks[-1] - 188) - start == pytest.approx(0.08 - 0.04 / 20)
+    assert pace(marks[-1]) is None                         # no mark past it yet
+
+
+def test_the_pacing_clock_covers_what_cum_pcr_leaves_out(resv):
+    """Where the PCR chain breaks, cum_pcr does not advance: the cushion may
+    read low, never high. The bytes still go out, so the pacing clock takes them
+    at the byte rate. A garbage step that is accepted moves cum_pcr by all of
+    it, and the pacing clock by 0.25s over its bytes."""
+    p = resv.TsParser()
+    filler = _ts_packet(pid=0x101)
+    clock = [10.0]
+
+    def frames(n, size=100, **kw):                                    # `size` packets a frame, 40ms each
+        for _ in range(n):
+            p.feed(_ts_packet(pid=0x100, adaptation=True, pcr_base=round(clock[0] * 90000), **kw) + filler * (size - 1))
+            clock[0] += 0.04
+
+    def moved(fn):
+        before = p.cum_pcr, p.pace_s
+        fn()
+        return pytest.approx(p.cum_pcr - before[0], abs=1e-3), pytest.approx(p.pace_s - before[1], abs=1e-3)
+
+    frames(100)
+    assert moved(lambda: frames(10)) == (0.4, 0.4)
+    clock[0] += 3600
+    assert moved(lambda: frames(1, discontinuity=True)) == (0.0, 0.04)
+    p.on_reconnect()
+    clock[0] -= 500
+    assert moved(lambda: frames(1)) == (0.0, 0.04)
+    clock[0] += 3600
+    assert moved(lambda: frames(26)) == (0.0, 26 * 0.04)              # rejected until the chain re-anchors
+    clock[0] += 5.0
+    assert moved(lambda: frames(1)) == (5.04, 0.29)
+    frames(2400, size=40)                                             # 96s at 40% of the bitrate: the content rate is down there
+    assert moved(lambda: frames(1, size=40, discontinuity=True)) == (0.0, 0.04)
