@@ -62,7 +62,7 @@ class Run:
         """Parse the delaybuf.log telemetry lines into dicts.
         Format: cushion=Ns(pcr) buf=…MB out=…Mbps in=…Mbps crate=…Mbps in_total=…MB
                 reconnects=N ccerr=N pcrrej=N disc=N sync=N pcr_back=N vholes=N% aholes=N%
-                dry=…s maxgap=…s
+                dry=…s maxgap=…s owed=…s
         """
         pat = re.compile(
             r"cushion=(?P<cushion>\d+)s\((?P<src>pcr|byte)\)\s+"
@@ -79,6 +79,7 @@ class Run:
             r"pcr_back=(?P<pcr_back>\d+)"
             r"(?:\s+vholes=(?P<vholes>\d+)%\s+aholes=(?P<aholes>\d+)%)?"
             r"(?:\s+dry=(?P<dry>[\d.]+)s\s+maxgap=(?P<maxgap>[\d.]+)s)?"
+            r"(?:\s+owed=(?P<owed>[\d.]+)s)?"
         )
         out = []
         for line in self.log_file.read_text().splitlines():
@@ -102,6 +103,7 @@ def run_pipeline(
     duration_s: float = 75.0,
     front_s: float = 25.0,
     stalls: list[tuple[float, float]] | None = None,
+    freezes: list[tuple[float, float]] | None = None,
     outages: list[tuple[float, float]] | None = None,
     eof_at: float | None = None,
     corrupt_from: float | None = None,
@@ -116,7 +118,7 @@ def run_pipeline(
     """Run cdn_sim + reservoarr.py for duration_s seconds; return collected
     artifacts. Caller asserts on Run.stats_lines() / Run.log_text() / out_ts.
 
-    TIMEBASE: cdn_sim event times (stalls, outages, eof_at, corrupt_from) are on the
+    TIMEBASE: cdn_sim event times (stalls, freezes, outages, eof_at, corrupt_from) are on the
     sim's *edge clock*, which starts at front_s — the edge pretends front_s
     seconds of content already exist when the server starts. Wall-clock time
     of an event ≈ its edge time minus front_s. E.g. with front_s=25, a stall
@@ -133,6 +135,8 @@ def run_pipeline(
         cdn_argv.append("--pcr")
     for s, d in stalls or []:
         cdn_argv += ["--stall", f"{s}:{d}"]
+    for s, d in freezes or []:
+        cdn_argv += ["--freeze", f"{s}:{d}"]
     for s, d in outages or []:
         cdn_argv += ["--down", f"{s}:{d}"]
     if eof_at:

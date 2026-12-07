@@ -12,6 +12,7 @@ import importlib.util
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,9 @@ class FakeClock:
     def sleep(self, s):
         self.now += s + self.over
 
+    def __getattr__(self, name):                                      # strftime for log()
+        return getattr(time, name)
+
 
 @pytest.mark.parametrize("over", [0.0, 0.00025, 0.0036])
 def test_the_pacer_pays_back_oversleep(resv, monkeypatch, over):
@@ -166,7 +170,7 @@ def test_the_pacer_pays_back_oversleep(resv, monkeypatch, over):
     clock.now += 20                                                   # past the headstart window
     rate = 1_000_000                                                  # 8 Mbps
     level = resv.Level(crate=rate, rate=rate, cush_pcr=None, cush=resv.TARGET_S)
-    pacer.pace(resv.PACE_SLICE, level)                                # drops the 20s idle
+    pacer.pace(resv.PACE_SLICE, level)                                # anchors: the 20s before it is not owed
     start = clock.now
     for _ in range(1000):
         pacer.pace(resv.PACE_SLICE, level)
@@ -214,7 +218,7 @@ def content_pacer(resv, monkeypatch, rate, density):
     content = Content(resv, rate, density)
     pacer = resv.Pacer(content.parser, resv.Reservoir(threading.Event()))
     clock.now += 20                                                   # past the headstart window
-    content.run(pacer, 1.0)                                           # anchors, drops the 20s idle
+    content.run(pacer, 1.0)                                           # anchors: the 20s before it is not owed
     return clock, content, pacer
 
 
@@ -330,3 +334,165 @@ def test_the_release_factor_applies_to_content_time(resv, monkeypatch):
     start = clock.now
     content.run(pacer, 60.0)
     assert clock.now - start == pytest.approx(60.0 / 1.15, abs=0.05)
+
+
+def timed(clock, fn):
+    start = clock.now
+    fn()
+    return clock.now - start
+
+
+def log_text(resv):
+    return Path(resv.LOG_FILE).read_text() if Path(resv.LOG_FILE).exists() else ""
+
+
+def test_a_dry_spell_is_paid_back_at_the_payback_factor(resv, monkeypatch):
+    """Discussion #46: a dry spell over 2s was written off, and the provider's
+    catch-up burst refilled the cushion instead, so the player and Dispatcharr's
+    ingest buffer detection never got those seconds back. Now the release goes
+    out at 1.5x until it is back where it would have been."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    start = clock.now
+    clock.now += 5.0                                                  # reservoir dry for 5s
+    assert timed(clock, lambda: content.run(pacer, 3.0)) == pytest.approx(2.0, abs=0.05)   # 1.5x, not line speed
+    assert pacer.behind() == pytest.approx(5.0 - 1.0, abs=0.05)
+    content.run(pacer, 12.0)
+    assert pacer.owed == 0.0
+    assert clock.now - start == pytest.approx(15.0, abs=0.05)        # where it would be without the spell
+    assert timed(clock, lambda: content.run(pacer, 30.0)) == pytest.approx(30.0, abs=0.05)
+    assert log_text(resv).count("payback: release 5.0s behind its pace") == 1
+
+
+def test_a_dry_spell_of_up_to_2s_goes_out_at_line_speed(resv, monkeypatch):
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    clock.now += 1.5
+    content.run(pacer, 0.012)
+    assert pacer.behind() == pytest.approx(1.5, abs=0.02)
+    assert timed(clock, lambda: content.run(pacer, 10.0)) == pytest.approx(10.0 - 1.5, abs=0.05)
+    assert pacer.owed == 0.0
+    assert "payback" not in log_text(resv)
+
+
+def test_two_dry_spells_add_up(resv, monkeypatch):
+    """Nothing paid between them (no cushion above 3s): both are owed."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    start = clock.now
+    content.lead = 2.0
+    clock.now += 3.0
+    content.run(pacer, 0.6)
+    clock.now += 4.0
+    content.run(pacer, 0.6)
+    assert pacer.owed == pytest.approx(7.0, abs=0.05)
+    content.lead = 10.0
+    content.run(pacer, 30.0)
+    assert clock.now - start == pytest.approx(31.2, abs=0.05)
+    assert pacer.behind() < 0.01
+
+
+def test_falling_behind_again_while_paying_back_drops_the_debt(resv, monkeypatch):
+    """A feed that arrives in 10s bursts, after a stall it never caught up on:
+    each burst lifts the cushion over 3s, the payback drains it, and the
+    reservoir runs dry before the next one. Booked as a new spell, that went
+    on for every burst, and the 120s expiry never came."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 2.0
+    clock.now += 5.0                                                  # owed, nothing to pay from
+    content.run(pacer, 0.1)
+    for _ in range(5):                                                # 10s bursts, nothing between them
+        burst_start = clock.now
+        content.lead = 10.0
+        while content.lead > 0.05:
+            before = content.released
+            content.run(pacer, 0.1)
+            content.lead -= content.released - before
+        clock.now = max(clock.now, burst_start + 10.0)                # dry until the next burst
+    log = log_text(resv)
+    assert log.count("payback: release") == 1
+    assert log.count("payback: dropped") == 1
+    assert pacer.owed == 0.0
+
+
+def test_no_floor_under_one_while_the_player_is_owed(tmp_path, monkeypatch):
+    resv = load(tmp_path, RESV_FLOOR="0.97")
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 2.0
+    content.run(pacer, resv.GRACE_S)
+    assert timed(clock, lambda: content.run(pacer, 10.0)) == pytest.approx(10.0 / 0.97, abs=0.05)
+    clock.now += 5.0
+    assert timed(clock, lambda: content.run(pacer, 30.0)) == pytest.approx(30.0, abs=0.05)
+    assert pacer.owed == pytest.approx(5.0, abs=0.05)
+
+
+def test_nothing_is_paid_back_from_a_cushion_under_the_gate(resv, monkeypatch):
+    """A provider back at realtime with no catch-up burst leaves nothing to pay
+    from: the cushion is not drained under PAYBACK_MIN_CUSHION_S, and the debt
+    waits for a cushion to pay it from."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = resv.PAYBACK_MIN_CUSHION_S
+    clock.now += 5.0
+    assert timed(clock, lambda: content.run(pacer, 30.0)) == pytest.approx(30.0, abs=0.05)
+    assert pacer.owed == pytest.approx(5.0, abs=0.02)
+    content.lead = 10.0                                               # a burst came
+    assert timed(clock, lambda: content.run(pacer, 15.0)) == pytest.approx(10.0, abs=0.05)
+    assert pacer.owed == 0.0
+
+
+def test_the_payback_is_capped(resv, monkeypatch):
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    clock.now += 40.0
+    assert timed(clock, lambda: content.run(pacer, 60.0)) == pytest.approx(60.0 - resv.PAYBACK_MAX_S, abs=0.05)
+    assert pacer.owed == 0.0
+
+
+def test_what_cannot_be_paid_back_is_dropped(resv, monkeypatch):
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 2.0
+    clock.now += 5.0
+    content.run(pacer, resv.PAYBACK_EXPIRE_S - 1.0)
+    assert pacer.owed == pytest.approx(5.0, abs=0.02)
+    content.run(pacer, 2.0)
+    assert pacer.owed == 0.0
+    assert "payback: dropped 5.0s still owed 120s after" in log_text(resv)
+    content.lead = 10.0
+    assert timed(clock, lambda: content.run(pacer, 30.0)) == pytest.approx(30.0, abs=0.05)
+
+
+@pytest.mark.parametrize("gap", [0.0, 3.0])
+def test_a_slow_head_start_is_not_owed_but_a_gap_after_it_is(resv, monkeypatch, gap):
+    """The head start goes out as fast as it comes in. How long that took is
+    not time the release fell behind; before 6.10.0 the first paced slice saw
+    all of it as such, harmless only while anything over 2s was written off."""
+    rate = 1_000_000
+    clock = FakeClock(0.0)
+    monkeypatch.setattr(resv, "time", clock)
+    content = Content(resv, rate, rate)
+    pacer = resv.Pacer(content.parser, resv.Reservoir(threading.Event()))
+    while content.released < resv.HEADSTART_S + Content.MARK_S:     # trickles in over 4s
+        content.released += resv.PACE_SLICE / rate
+        clock.now += 0.8 * resv.PACE_SLICE / rate
+        pacer.pace(resv.PACE_SLICE, content.level(content.released // Content.MARK_S * Content.MARK_S))
+    assert clock.now - 1000.0 == pytest.approx(0.8 * (resv.HEADSTART_S + Content.MARK_S), abs=0.02)
+    clock.now += gap
+    assert timed(clock, lambda: content.run(pacer, 20.0)) == pytest.approx(20.0 - gap, abs=0.05)
+    assert pacer.behind() < 0.01
+
+
+def test_payback_overrides_a_floor_under_one_and_the_floor_holds_outside_it(tmp_path, monkeypatch):
+    resv = load(tmp_path, RESV_FLOOR="0.97")
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 15.0                                               # under the target: the floor applies
+    content.run(pacer, resv.GRACE_S)                                  # past the grace
+    assert timed(clock, lambda: content.run(pacer, 30.0)) == pytest.approx(30.0 / 0.97, abs=0.05)
+    clock.now += 5.0
+    assert timed(clock, lambda: content.run(pacer, 15.0)) == pytest.approx(10.0, abs=0.05)
+    assert pacer.owed == 0.0
+    assert timed(clock, lambda: content.run(pacer, 30.0)) == pytest.approx(30.0 / 0.97, abs=0.05)

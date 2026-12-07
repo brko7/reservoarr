@@ -89,6 +89,23 @@ STATS_EVERY_S = 15.0
 CHARGE_BOUND = 4.0                                                    # content time trusted within 1/4..4x the byte-rate time
 CONTENT_STALE_S = 1.0                                                 # byte-rate time without a PCR advance: stuck clock
 TRUE_UP_MAX_S = 0.25                                                  # most one true-up may add to the byte-rate charge
+# Time the release fell behind its pace (a dry reservoir, a write that blocked)
+# is owed to the player. Up to OWED_LINE_S goes out as fast as data comes in.
+# Past that, all of it used to be written off, so a dry spell's seconds were lost to
+# the player for good and the provider's catch-up burst refilled the cushion
+# instead: Dispatcharr's ingest buffer detection then drains its Buffer Budget
+# and switches streams (discussion #46). Now that time is paid back at
+# PAYBACK_FACTOR, only out of the cushion above PAYBACK_MIN_CUSHION_S, at most
+# PAYBACK_MAX_S of it, and what is still owed PAYBACK_EXPIRE_S after the last
+# spell is dropped: by then the player has rebuffered and Dispatcharr has acted.
+# Falling that far behind again while paying back drops it too: on a feed that
+# arrives in bursts the payback itself ran the reservoir dry before the next one,
+# and booked as a new spell it would do so on every burst.
+OWED_LINE_S = 2.0
+PAYBACK_FACTOR = 1.5
+PAYBACK_MIN_CUSHION_S = 3.0
+PAYBACK_MAX_S = 15.0
+PAYBACK_EXPIRE_S = 120.0
 # Ingest-side TS-corruption detector (#5): a sustained CC/sync error rate while
 # data still flows = wedged/corrupt upstream, detectable ~30s before the ffmpeg
 # stderr loop trigger. Log-only ("would-fire") until a 2nd real episode confirms
@@ -1437,7 +1454,8 @@ def release_factor(cushion_s, since_release_s):
     FLOOR under 1.0 still holds 1.0 for the first GRACE_S - the player owns
     only the small headstart then, and a sub-realtime feed could drain it
     before the bank settles. Ceiling 1.15: bleeding a big cushion faster IS
-    the v5 bug."""
+    the v5 bug. The Pacer's dry-spell payback goes past it, but only by the
+    seconds the player lost and only from the cushion above 3s."""
     floor = 1.0 if since_release_s < GRACE_S else FLOOR
     level_err = (cushion_s - TARGET_S) / TARGET_S
     return min(max(1.0 + 0.3 * level_err, floor), 1.15)
@@ -1459,7 +1477,10 @@ class Pacer:
     bytes in between and to TRUE_UP_MAX_S over it, so a garbage PCR the
     parser let through costs a quarter of a second at most. The content rate is a 90s average: bytes
     alone ran a VBR channel under realtime whenever it was denser than that
-    average, down to ~40% of realtime when a drop in bitrate ended."""
+    average, down to ~40% of realtime when a drop in bitrate ended.
+
+    Time the release falls behind its pace, while the reservoir is dry or a
+    write blocks, is owed to the player: see OWED_LINE_S and PAYBACK_*."""
 
     def __init__(self, parser, reservoir, start_s=0.0):
         self.parser = parser
@@ -1468,8 +1489,11 @@ class Pacer:
         self.release_start = time.monotonic()                         # set once; intentionally NOT reset on
         #                                                               reconnect (no per-seam headstart re-dump)
         self.headstart_bytes = 0                                      # byte backstop before PCR lock
-        self.debt = 0.0                                               # seconds owed to pacing
-        self.last = time.monotonic()
+        self.debt = 0.0                                               # seconds of sleep owed; under 0, behind the pace
+        self.last = None                                              # the previous slice; None before the first
+        self.owed = 0.0                                               # seconds behind, once past OWED_LINE_S: paid back slower
+        self.owed_at = 0.0                                            # when the last of it fell behind
+        self.paid = 0.0                                               # of it paid back since then
         self.mark = None                                              # content position charged up to, None = unanchored
         self.pending = 0.0                                            # byte-rate time charged since the mark
         self.released_total = 0                                       # bytes out of the reservoir at the last measure()
@@ -1488,7 +1512,7 @@ class Pacer:
         return Level(crate, rate, cush_pcr, cush, released_s)
 
     def pace(self, n, level):
-        """Sleep off what releasing n more bytes owes: the content time they
+        """Sleep off what releasing n more bytes costs: the content time they
         carry, at the release factor."""
         now = time.monotonic()
         # Head start: HEADSTART_S seconds of *content* go out unpaced so
@@ -1499,10 +1523,19 @@ class Pacer:
                 and (released_s - self.start_s < HEADSTART_S if released_s is not None
                      else self.headstart_bytes < 2560 * 1024)):
             self.headstart_bytes += n
+            self.last = now                                           # the head start is no pause to pay back
             return
+        if self.last is None:
+            self.last = now                                           # nothing before the first slice is owed
+        if self.owed and now - self.owed_at > PAYBACK_EXPIRE_S:
+            log(f"payback: dropped {self.owed:.1f}s still owed {PAYBACK_EXPIRE_S:.0f}s after the release fell "
+                f"behind; not enough cushion above {PAYBACK_MIN_CUSHION_S:g}s to pay it from", stderr=False)
+            self.owed = 0.0
         factor = release_factor(level.cush, now - self.release_start)
+        if self.owed:                                                 # no floor under 1.0 while the player is owed
+            factor = max(factor, PAYBACK_FACTOR if level.cush > PAYBACK_MIN_CUSHION_S else 1.0)
         byte_s = n / level.rate
-        owed = byte_s
+        charge = byte_s                                               # content seconds this slice carries
         if released_s is None:
             self.mark = None                                          # unmeasurable: bytes alone
         elif self.mark is None:
@@ -1518,9 +1551,15 @@ class Pacer:
                 if self.pending <= CONTENT_STALE_S:
                     content_s = min(max(advanced, self.pending / CHARGE_BOUND), self.pending * CHARGE_BOUND,
                                     self.pending + TRUE_UP_MAX_S)
-                    owed += content_s - self.pending
+                    charge += content_s - self.pending
                 self.mark, self.pending = released_s, 0.0
-        self.debt += owed / factor
+        self.debt += charge / factor
+        if factor > 1.0 and self.owed:
+            # Content released at the factor takes 1/factor of its time: the
+            # rest is what the player gets back.
+            paid = min(charge * (1.0 - 1.0 / factor), self.owed)
+            self.owed -= paid
+            self.paid += paid
         self.debt -= now - self.last
         self.last = now
         if self.debt > 0.005:
@@ -1529,8 +1568,28 @@ class Pacer:
             # ~0.23ms per 12ms slice on Linux, 2% under the target rate on an
             # 8 Mbps channel, which a small player buffer runs dry on.
             time.sleep(self.debt)
-        elif self.debt < -2.0:
-            self.debt = 0.0                                           # don't bank idle time
+        elif self.debt < -OWED_LINE_S:
+            # Too far behind to send at line speed: the reservoir was dry, or a
+            # write blocked. It used to be written off here.
+            behind = -self.debt
+            self.debt = 0.0
+            if self.owed and self.paid:
+                log(f"payback: dropped {self.owed + behind:.1f}s; the release fell {behind:.1f}s behind again "
+                    f"while paying back", stderr=False)
+                self.owed = 0.0
+            else:
+                self.owed = min(self.owed + behind, PAYBACK_MAX_S)
+                self.owed_at = now
+                log(f"payback: release {behind:.1f}s behind its pace (reservoir dry or a write blocked); "
+                    f"{self.owed:.1f}s owed, paid back at {PAYBACK_FACTOR:g}x from the cushion above "
+                    f"{PAYBACK_MIN_CUSHION_S:g}s", stderr=False)
+            self.paid = 0.0
+
+    def behind(self):
+        """Seconds the release is behind its pace: still owed, plus what goes
+        out as fast as data comes in. A dry spell still going is not counted
+        until the release resumes."""
+        return self.owed + max(-self.debt, 0.0)
 
 
 class CorruptionDetector:
@@ -1948,11 +2007,11 @@ class Stream:
             if timeline and now - timeline.saved_at >= TS_SAVE_EVERY_S:
                 timeline.save(time.time())
             if now - last_stats >= STATS_EVERY_S:
-                self.report(level, out_since_stats / (now - last_stats))
+                self.report(level, out_since_stats / (now - last_stats), pacer.behind())
                 out_since_stats = 0
                 last_stats = now
 
-    def report(self, level, orate):
+    def report(self, level, orate, behind):
         p, res = self.parser, self.reservoir
         src = "pcr" if level.cush_pcr is not None else "byte"
         vholes, aholes = p.take_holes_pct()
@@ -1963,7 +2022,7 @@ class Stream:
             f"pcrrej={p.pcr_rejects} disc={p.pcr_disc} sync={p.sync_losses} "
             f"pcr_back={p.pcr_back} vholes={vholes}% aholes={aholes}% "
             f"dry={res.take_dry(max(DRY_SPELL_MIN_S, 2 * p.chunk_s())):.1f}s "
-            f"maxgap={self.upstream.take_max_gap():.1f}s",
+            f"maxgap={self.upstream.take_max_gap():.1f}s owed={behind:.1f}s",
             stderr=False)
         if self.decode:
             n = self.decode.take_window_errors()

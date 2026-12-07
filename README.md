@@ -136,13 +136,21 @@ Since 6.7.0, once the cushion is gone and nothing has arrived for 5s, the proces
 
 With no backup stream, the next process waits for the provider to come back. A stream URL gets this fast exit once every 31 minutes, because Dispatcharr ends a channel with nowhere to go after three exits; another outage in that time freezes for as long as it lasts, and Dispatcharr's health monitor acts after 20-25s, as before ([docs/TUNABLES.md](docs/TUNABLES.md)).
 
+### "Dispatcharr's Buffer Budget drains and the channel switches, while the log looks healthy"
+
+Dispatcharr's dev builds have "Experimental ingest buffer detection" (Settings → Proxy, on by default). It takes every second the stream falls behind realtime off the channel's Buffer Budget (New Client Buffer, 6s by default), marks the channel buffering after a second at 0, and switches to the next stream after Buffering Timeout.
+
+1. **Before 6.10.0, every dry spell over 2s.** When the provider stalled for longer than the cushion, the reservoir ran dry, and the provider's catch-up burst then refilled the cushion instead of reaching the player. `cushion=` looked healthy again while the player, and the budget, stayed that many seconds behind for good, until the channel switched ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Look for `dry=` above `0.0s` on the lines around a drop; the cushion has often refilled by the next line. Update: 6.10.0 pays those seconds back (`owed=` on the stats line, [docs/TELEMETRY.md](docs/TELEMETRY.md)).
+2. **`RESV_FLOOR` under `1.0`.** The floor feeds the stream below realtime on purpose, which drains the budget: at `0.97`, all 6s in about 200s. Remove it.
+3. If neither fits, with `dry=0.0s` and `owed=0.0s` while the budget still trickles down, please open an issue with those lines and Dispatcharr's `channel_buffering` event.
+
 ### "Cushion never reaches the target"
 
 `cushion=` plateaus at 5–15s and won't climb. Three common causes:
 
 1. **Source is bitrate-degraded.** Compare `crate=` (PCR content rate) to your channel's nominal rate. If `crate` is well under (e.g. a "5 Mbps" HD channel showing `crate=2 Mbps`), the CDN is throttling and the front-load burst doesn't contain 30s of content. **Nothing to fix in reservoarr; talk to your provider.**
 2. **Cushion is stuck on `(byte)` source.** The PCR clock never locked. Check `pcrrej=`; if it's climbing every window, the stream's PCR samples are unparseable. Try `tools/parsecheck.py` on a captured upstream to confirm.
-3. **The CDN front-loads less than the target.** Since 6.5.0 reservoarr never feeds the player below realtime (`RESV_FLOOR=1.0`), so the cushion holds what the CDN front-loads, minus the `RESV_HEADSTART_S` (5s) that goes straight to the player, and what its catch-up bursts bring after a gap: a CDN that front-loads 10s leaves 5s. On Plex, `RESV_FLOOR=0.97` builds the rest by feeding Plex ~3% under realtime until the target is reached; that deficit comes out of the client's buffer, so read the next entry first.
+3. **The CDN front-loads less than the target.** Since 6.5.0 reservoarr never feeds the player below realtime (`RESV_FLOOR=1.0`), so the cushion holds what the CDN front-loads, minus the `RESV_HEADSTART_S` (5s) that goes straight to the player, and what its catch-up bursts bring after a gap (after one that ran the reservoir dry, minus what the player is paid back): a CDN that front-loads 10s leaves 5s. On Plex, `RESV_FLOOR=0.97` builds the rest by feeding Plex ~3% under realtime until the target is reached; that deficit comes out of the client's buffer, so read the next entry first.
 
 ### "Micro-stutters every so often, the log looks healthy"
 
@@ -200,7 +208,7 @@ Open a [Discussion](https://github.com/brko7/reservoarr/discussions) with:
 
 ## How it works
 
-Pacing happens in the wrapper, not in ffmpeg. The reservoir fetches upstream bytes eagerly while a controller releases them to ffmpeg in **content time**: each slice goes out at the stream's PCR content rate (bytes per second of media time) and is trued up to the content it carries at every PCR, so a channel whose bitrate varies still reaches the player in realtime. The controller holds a ~30s cushion. The CDN's per-connection front-load burst banks the cushion; gaps shorter than the cushion drain it without the player ever noticing.
+Pacing happens in the wrapper, not in ffmpeg. The reservoir fetches upstream bytes eagerly while a controller releases them to ffmpeg in **content time**: each slice goes out at the stream's PCR content rate (bytes per second of media time) and is trued up to the content it carries at every PCR, so a channel whose bitrate varies still reaches the player in realtime. The controller holds a ~30s cushion. The CDN's per-connection front-load burst banks the cushion; gaps shorter than the cushion drain it without the player ever noticing. A longer gap runs the reservoir dry, and the player falls behind by that much; when the CDN then sends its backlog, those seconds go to the player first, at 1.5× and only out of the cushion above 3s, and the rest refills the cushion (6.10.0).
 
 Why pace here and not with `ffmpeg -re`: the provider's streams carry occasional corrupt packets with garbage DTS values, and `-re` sleeps on them (observed 25s output freeze with a full reservoir). The PCR clock reservoarr paces on is filtered: a garbage sample is rejected by a plausibility window and the chain re-anchors, and the content time charged between two PCRs is held to ¼–4× the byte-rate time of the bytes in between and to 0.25s over it, so one that slips through costs at most a quarter of a second, not a 25s sleep.
 
