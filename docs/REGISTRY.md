@@ -12,12 +12,21 @@ This doc covers ongoing maintenance: how to push new versions to the registry, w
 
 ## Updating the registry for a new reservoarr release
 
+This is automated: `release.yml`'s last step dispatches `registry-pr.yml`, which
+opens the bump PR (see [RELEASING.md](RELEASING.md)), and the registry's bot
+merges it once the checks pass. Automatic merging is
+[not guaranteed](https://github.com/Dispatcharr/Plugins/blob/main/CONTRIBUTING.md#automatic-merging):
+it covers clean updates to an existing plugin, by default four per plugin and
+four per author in 24 hours. A failed check, a security finding or a PR marked
+for manual review waits for a maintainer. If our workflow is broken, the manual
+equivalent is:
+
 1. Cut the reservoarr release first (`vX.Y.Z` tag, `release.yml` builds the zip).
 2. Fork or update your fork of [Dispatcharr/Plugins](https://github.com/Dispatcharr/Plugins).
 3. Edit `plugins/reservoarr/plugin.json` — bump `version` to the new value.
 4. Open a PR with title `[reservoarr] Bump to vX.Y.Z` (or similar — bot enforces the title format).
 5. The validation bot runs CodeQL + ClamAV + version-bump checks. Wait for green.
-6. Wait for maintainer merge.
+6. Wait for the merge: the bot's, or a maintainer's if it was held for review.
 
 If you're also updating the logo or README in the registry directory (not just bumping the manifest), follow the same PR flow — but understand the version-bump rule below.
 
