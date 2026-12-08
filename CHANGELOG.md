@@ -2,6 +2,13 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.10.3] — 2026-12-08
+
+6.10.2 for the Dispatcharr plugin registry, which refused 6.10.2. Nothing changes in how the plugin or `reservoarr.py` works; what is new since 6.10.1 is under 6.10.2 below.
+
+- **The problem.** The registry scans plugins with CodeQL and blocked 6.10.2 for installing `reservoarr.py` readable by every user (mode `0755`, rule `py/overly-permissive-file`). Earlier versions installed it with the same mode, set in a way the rule does not see.
+- **The change.** The mode stays, and both places are marked as an exception with the reason: the script is public code with no secrets in it, only its owner can write to it, and after a `PUID` change the new user must still be able to run it, or every channel stops.
+
 ## [6.10.2] — 2026-12-08
 
 The Dispatcharr plugin loads even when it can't install its script, and its page says what is wrong and how to fix it ([discussion #69](https://github.com/brko7/reservoarr/discussions/69)). `reservoarr.py` is unchanged.
