@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "reservoarr"
-    version = "6.10.3"
+    version = "6.11.0"
     description = "Delay-buffer stream profile that absorbs IPTV CDN gaps so Plex Live TV stops dying"
     author = "brko7"
     help_url = "https://github.com/brko7/reservoarr"
@@ -200,7 +200,6 @@ class Plugin:
         try:
             # Created as 0755, so that it normally needs no chmod. Readable by every
             # user on purpose, see _make_executable().
-            # codeql[py/overly-permissive-file]
             with open(tmp, "xb", opener=lambda path, flags: os.open(path, flags, 0o755)) as f:
                 f.write(code)
             self._make_executable(tmp)
@@ -227,7 +226,6 @@ class Plugin:
         # owner. The script is public code with no secrets in it, and after a PUID
         # change the new user must still be able to run it, or every channel stops.
         with contextlib.suppress(OSError):
-            # codeql[py/overly-permissive-file]
             os.chmod(path, 0o755)
         if not os.access(path, os.X_OK):
             raise PermissionError(errno.EACCES, "The file can't be made executable", path)

@@ -137,6 +137,12 @@ AUDIO_ARGS = {
 AUDIO_CODEC_REQUESTED = os.getenv("RESV_AUDIO_CODEC", "ac3").strip().lower()
 AUDIO_CODEC = AUDIO_CODEC_REQUESTED if AUDIO_CODEC_REQUESTED in AUDIO_ARGS else "ac3"
 AUDIO_FILL_GAPS = os.getenv("RESV_AUDIO_FILL_GAPS", "0") == "1"
+# RESV_DUMP_EXTRA=1: put the SPS/PPS ffmpeg's probe found ahead of every keyframe, as
+# releases before 6.11.0 did. Off by default: they land ahead of the access unit
+# delimiter, which must come first in a frame, and iMPlayer drops frames on that
+# (discussion #46). The source's own SPS/PPS are in the copied video, and ffmpeg's
+# mpegts muxer adds the probed ones, in the right place, to an H.264 IDR without any.
+DUMP_EXTRA = os.getenv("RESV_DUMP_EXTRA", "0") == "1"
 REPLAY_SKIP = os.getenv("RESV_REPLAY_SKIP", "0") == "1"
 REPLAY_MAX_S = float(os.getenv("RESV_REPLAY_MAX_S", "60"))
 REPLAY_HOLD_BYTES = 1024 * 1024
@@ -175,7 +181,8 @@ FFMPEG_CMD = [
     "-analyzeduration", "1000000", "-probesize", "500000",
     "-i", "pipe:0",
     "-map", "0:v", "-map", "0:a:0",
-    "-c:v", "copy", "-bsf:v", "dump_extra=freq=keyframe",
+    "-c:v", "copy",
+    *(["-bsf:v", "dump_extra=freq=keyframe"] if DUMP_EXTRA else []),
     *AUDIO_ARGS[AUDIO_CODEC],
     *(["-af", "aresample=async=1"] if AUDIO_FILL_GAPS else []),
     *(["-metadata:s:a:0", f"language={AUDIO_LANG}"] if AUDIO_LANG_OK else []),

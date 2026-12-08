@@ -1,7 +1,7 @@
 """RESV_AUDIO_LANG: tag the audio track's language, nothing else.
 
-The default command is the one every earlier release ran. The invariant tokens
-(#3 ac3, #4 dump_extra, #8 -loglevel warning, #1 no -re/-readrate) must hold with
+Without it the command carries no language tag at all. The invariant tokens
+(#3 ac3, #4 no dump_extra, #9 -loglevel warning, #1 no -re/-readrate) must hold with
 and without the tunable, and the tag must sit between the input and the output.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ RESERVOIR_PATH = Path(__file__).resolve().parent.parent.parent / "reservoarr.py"
 
 DEFAULT_TAIL = [
     "-map", "0:v", "-map", "0:a:0",
-    "-c:v", "copy", "-bsf:v", "dump_extra=freq=keyframe",
+    "-c:v", "copy",
     "-c:a", "ac3", "-b:a", "192k", "-ac", "2",
     "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "pipe:1",
 ]
@@ -39,8 +39,7 @@ def load(tmp_path, **env):
 
 def check_invariants(cmd):
     assert cmd[cmd.index("-c:a") + 1] == "ac3"
-    assert cmd[cmd.index("-bsf:v") + 1] == "dump_extra=freq=keyframe"
-    assert cmd.count("-bsf:v") == 1
+    assert "-bsf:v" not in cmd
     assert cmd[cmd.index("-loglevel") + 1] == "warning"
     assert cmd.index("-i") < cmd.index("-map") < cmd.index("-f")
     assert cmd[-1] == "pipe:1"
