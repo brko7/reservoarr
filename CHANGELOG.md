@@ -2,6 +2,26 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.11.0] — 2026-12-08
+
+Keyframes go out the way the source sent them, without a second copy of the video headers in front. iMPlayer drops frames on that copy ([@sm0keb0x](https://github.com/sm0keb0x), [discussion #46](https://github.com/brko7/reservoarr/discussions/46)). **This changes the ffmpeg command on every install.** New `RESV_DUMP_EXTRA` tunable, default `0`; `1` gives the old command.
+
+- **The problem.** On 6.10.1, with a clean log and `drift=+0.0s` throughout, iMPlayer dropped frames with a slight judder on a channel that plays smoothly on Dispatcharr's own ffmpeg profile. That profile judders too with only `-bsf:v dump_extra=freq=keyframe` added, and reservoarr still does with AAC audio instead of AC3. reservoarr has always used that filter, so that a player joining mid-stream finds SPS/PPS at the next keyframe. But it puts its copy at the very front of the keyframe, ahead of the access unit delimiter if the source has them, and the delimiter must come first in a frame. ExoPlayer, which many Android players are built on, cuts H.264 frames at the delimiter, so the copy ends up at the end of the frame before. The copy is also the one from the start of the tune: after the channel changes its encoder settings, every keyframe carries the old SPS/PPS and then the right ones.
+
+  The reporter ran this version's `reservoarr.py` before the release, on the same channel: no judder. Why iMPlayer drops frames on the copy is not known; we don't have it here, and ffmpeg decodes the same pictures from both versions. Where ffmpeg's 500KB probe finds no SPS (`unspecified size` in the log), the filter adds nothing for the whole tune, so on 6.10.3 and earlier the same channel can judder on one tune and not on the next.
+
+- **The change.** The filter is off. The video is copied, so the source's own SPS/PPS are there. To an H.264 IDR frame that has none, ffmpeg's mpegts muxer adds the ones its probe found, after the delimiter (ffmpeg 5.1.11, and 6.0 or later). Invariant #4 is now about the result, not the filter.
+
+- **What is lost**, and what `RESV_DUMP_EXTRA=1` is for:
+  - A source that leaves the headers out of some keyframes, other than H.264 IDR frames. A player that starts or joins at such a keyframe has no picture until the next one with headers, as on the source itself. For the first viewer `RESV_START_AT_KEYFRAME=1` avoids it as well.
+  - A tune whose first keyframe does not open with a start code, which can happen if the source does not align its PES packets to frames. ffmpeg exits with `bitstream malformed, no startcode found`, as it does on Dispatcharr's own profile; the filter's copy in front hid that.
+
+- **Measured** with reservoarr's ffmpeg command, ffmpeg 9.0.2, on synthetic H.264 (IDR and open GOP), HEVC and MPEG-2, the units of every keyframe read from the TS. Each H.264 and HEVC keyframe had a second set of headers ahead of the delimiter on 6.10.3, and has exactly the source's units now; MPEG-2 is the same on both. A player joining at four points of the output waits as long for a keyframe with SPS as before. With SPS/PPS left on every fourth keyframe only, that still holds for H.264 IDR; HEVC and open GOP wait up to 2.5s where 6.10.3 took 0.5s.
+
+- **Plugin.** The two CodeQL exceptions from 6.10.3 are gone, at the registry's request: it is making that rule non-blocking, and a leftover exception would still need a manual review.
+
+- **Tests.** Unit (414 → 418): the filter is in the command only with `RESV_DUMP_EXTRA=1`. e2e: new `tests/e2e/test_keyframe_headers.py` checks in reservoarr's output that every frame starts with its delimiter and every keyframe has one SPS and one PPS, also where the source has them on every fourth keyframe only; both cases fail on 6.10.3. Not tested: Plex, or any Android player other than iMPlayer.
+
 ## [6.10.3] — 2026-12-08
 
 6.10.2 for the Dispatcharr plugin registry, which refused 6.10.2. Nothing changes in how the plugin or `reservoarr.py` works; what is new since 6.10.1 is under 6.10.2 below.

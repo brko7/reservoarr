@@ -9,9 +9,9 @@ A delay-buffer **stream profile for [Dispatcharr](https://github.com/Dispatcharr
 
 ```
 upstream HTTP  ──►  RAM reservoir  ──►  paced release  ──►  ffmpeg remux  ──►  Dispatcharr  ──►  Plex
-(urllib, eager  (≤256MB,             (sleeps in content     (video copy +
- fetch,          ~30s target          time, off the          dump_extra,
- auto-reconnect) cushion)             PCR clock)             audio → AC3/AAC)
+(urllib, eager  (≤256MB,             (sleeps in content     (video copy,
+ fetch,          ~30s target          time, off the          audio → AC3/AAC)
+ auto-reconnect) cushion)             PCR clock)
 ```
 
 Plex Live TV's tuner gives up after ~15s of input starvation. IPTV CDNs commonly deliver TS in short bursts with prime-time gaps that exceed this, plus corrupt packets with garbage DTS, mid-stream EOFs, and per-connection corrupt-loops. `reservoarr.py` sits between the CDN and Plex, eagerly drains the upstream into a RAM reservoir, and releases bytes to ffmpeg at the stream's measured PCR content rate — so playback runs ~30s behind live and gaps shorter than the cushion are invisible to Plex.
@@ -188,6 +188,12 @@ For the last one:
 Lowering `RESV_TARGET_S` also stops it, but releases everything above the new target at up to 1.15×, so reservoarr keeps only that much.
 
 If none of these fits, check delivery from upstream. Since 6.7.0 the stats line has `dry=` and `maxgap=`: on the window with the freeze, values above healthy mean the data did not arrive; both flat means the release or something downstream ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
+
+### "The player drops frames or judders, the log looks healthy"
+
+Motion is slightly jerky from soon after the start and the player counts dropped frames, while `drift=` stays around `+0.0s`, `dry=` is `0.0s` and the error counters are zero. The same channel is smooth on Dispatcharr's own ffmpeg profile.
+
+Before 6.11.0, on tunes where ffmpeg found the video headers (SPS/PPS) right at the start, reservoarr put an extra copy of them ahead of every keyframe, in a place the H.264 and HEVC standards don't allow. iMPlayer drops frames on that ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Update to 6.11.0, and leave `RESV_DUMP_EXTRA` out of the profile. If it still judders, [open an issue](https://github.com/brko7/reservoarr/issues) with the first minute of `delaybuf.log` from that tune and the name of the player.
 
 ### "ccerr or sync errors keep climbing"
 

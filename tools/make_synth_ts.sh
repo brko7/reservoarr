@@ -18,7 +18,7 @@ GOP=${SYNTH_GOP:-50}       # frames per keyframe
 
 # -preset ultrafast keeps gen time <2s; -pix_fmt yuv420p for broad compat;
 # -muxrate forces a stable byte rate so cdn_sim can pace deterministically;
-# explicit -g 50 (1 keyframe/2s; SYNTH_GOP for a long-GOP channel) so dump_extra has something to repeat against.
+# explicit -g 50 (1 keyframe/2s; SYNTH_GOP for a long-GOP channel) so a run sees several keyframes.
 # -fflags +bitexact strips encoder timestamps for reproducible output across hosts.
 ffmpeg -hide_banner -loglevel error -y \
     -fflags +bitexact \
