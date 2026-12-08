@@ -87,7 +87,7 @@ class Plugin:
                 "label": "After you click Generate",
                 "type": "info",
                 "description": "1) A Stream Profile named 'reservoarr' appears in Settings → "
-                               "Stream Settings → Profiles. 2) If you ticked 'Set as default' "
+                               "Stream Profiles. 2) If you ticked 'Set as default' "
                                "above, every channel uses it automatically; otherwise assign "
                                "it per-channel under Channels → Edit. 3) Tune a channel in "
                                "your client and tail /data/scripts/logs/delaybuf.log — you "

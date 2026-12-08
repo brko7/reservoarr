@@ -14,7 +14,7 @@ Put them in the stream profile, in front of the script, with `/usr/bin/env`:
 | Parameters | `RESV_TARGET_S=40 RESV_AUDIO_LANG=fra /data/reservoarr/reservoarr.py {streamUrl} {userAgent}` |
 
 - Any number of `RESV_X=value` pairs, space-separated, before the script path. Values must not contain spaces.
-- Create a **new** profile (Settings → Stream Settings → Profiles) rather than editing the generated one: **Generate Stream Profile** resets the command and parameters of a profile with the same name.
+- Create a **new** profile (Settings → Stream Profiles) rather than editing the generated one: **Generate Stream Profile** resets the command and parameters of a profile with the same name.
 - The profile lives in Dispatcharr's database, so it survives plugin updates and container recreation. It takes effect on the next tune; no restart.
 - A profile per setting combination also gives you per-channel values (assign it to those channels), which `RESV_TS_CHANNEL` needs anyway.
 - Without `/usr/bin/env` and without a variable, the script runs on its defaults.

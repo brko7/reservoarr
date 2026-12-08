@@ -33,7 +33,7 @@ If your provider streams cleanly and Plex stays happy, you don't need this.
 1. **Install** the plugin: Dispatcharr → Plugins → **Find Plugins** → search `reservoarr` → Install.
 2. **Open** the plugin settings (Plugins → reservoarr). If it says "This plugin has no configurable settings", see [Troubleshooting](#troubleshooting).
 3. **(Optional)** tick **"Set as default Stream Profile"** if you want every channel to use it without per-channel assignment. Leave off if you only want it on a subset of channels.
-4. Click **Generate Stream Profile**. A profile named `reservoarr` appears in Settings → Stream Settings → Profiles.
+4. Click **Generate Stream Profile**. A profile named `reservoarr` appears in Settings → Stream Profiles.
 5. **Refresh** the Dispatcharr browser tab (the profile picker is cached client-side).
 
 If you didn't set it as default in step 3, assign it per-channel: Channels → Edit → **Stream Profile** → `reservoarr`.
@@ -45,7 +45,7 @@ That's it. Now [tune a channel](#first-channel-tune) to confirm it's working.
 ### Option 2 — Vendored copy + manual Stream Profile
 
 1. Put `reservoarr.py` inside the Dispatcharr container's mounted `/data` volume (e.g. `/data/scripts/reservoarr.py`). Make it executable (`chmod +x`).
-2. In Dispatcharr → Settings → Stream Settings → Profiles, add:
+2. In Dispatcharr → Settings → Stream Profiles, add:
 
    | Field | Value |
    |---|---|

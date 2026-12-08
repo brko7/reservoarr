@@ -14,6 +14,8 @@ The Dispatcharr plugin loads even when it can't install its script, and its page
 
   Failed actions are now raised as exceptions. Dispatcharr 0.25.0 showed the old ones, such as an invalid profile name, as a green notification.
 
+  The plugin page and the docs now give the right place for the generated profile: Settings → Stream Profiles.
+
 - **Tests.** New `tests/unit/test_plugin.py` (372 → 412), the first tests for the plugin. 24 of the 40 fail on 6.10.1. Also run from the zip in a Linux container, as user 568 on files owned by root: it installs wherever the folder or the script is writable, and otherwise the command on the page, followed by a reload, fixes it. Not tested: a real ZFS dataset with restricted ACLs, and the page in a running Dispatcharr.
 
 ## [6.10.1] — 2026-12-08
