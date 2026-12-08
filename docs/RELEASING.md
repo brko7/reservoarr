@@ -1,18 +1,18 @@
 # Releasing
 
 Maintainer guide for cutting a reservoarr release. The pipeline is automated
-from squash-merge to published zip; the registry bump stays manual.
+from squash-merge to published zip and the registry bump PR; only the upstream
+merge of that PR stays manual.
 
 ## The flow
 
 1. Branch, make the change, run `just all` locally.
-2. Bump the version in **four places** — CI's `tools/check_versions.py` blocks
-   the PR if any of them drift:
-   - `pyproject.toml` → `version`
-   - `plugin/plugin.json` → `version`
-   - `plugin/plugin.py` → the `version` class attribute
-   - `CHANGELOG.md` → add a `## [X.Y.Z] — YYYY-MM-DD` section (it becomes the
-     annotated tag body, and therefore the release notes context)
+2. Run `just bump X.Y.Z`. It rewrites the version in lockstep in
+   `pyproject.toml`, `plugin/plugin.json` and `plugin/plugin.py` (the `version`
+   class attribute), and scaffolds a `## [X.Y.Z] — YYYY-MM-DD` section in
+   `CHANGELOG.md`. Fill in that section: it becomes the annotated tag body, and
+   therefore the release notes context. CI's `tools/check_versions.py` blocks the
+   PR if any of the four drift.
 3. Open a PR whose squash-commit subject is exactly `vX.Y.Z — short subject`.
 4. Squash-merge once the required `test` check is green.
 5. Automation takes over:
@@ -24,11 +24,19 @@ from squash-merge to published zip; the registry bump stays manual.
    - **`release.yml`** re-checks version sync, builds the reproducible zip via
      `tools/build_zip.sh` (`SOURCE_DATE_EPOCH` pinned to the tag commit's
      timestamp), and publishes the GitHub Release with sha256s for both the
-     zip and the standalone `reservoarr.py`.
-6. **Manual**: open the Dispatcharr/Plugins PR bumping
-   `plugins/reservoarr/plugin.json`'s `version` — see [REGISTRY.md](REGISTRY.md).
-   Once merged, the registry re-publishes the zip and every Dispatcharr install
-   picks it up on its ~6h registry refresh.
+     zip and the standalone `reservoarr.py`. Its last step dispatches
+     `registry-pr.yml`.
+   - **`registry-pr.yml`** opens (or refreshes) the Dispatcharr/Plugins PR that
+     bumps `plugins/reservoarr/plugin.json`'s `version`, through the GitHub API
+     with the `REGISTRY_PR_TOKEN` secret (a classic PAT scoped to `public_repo`;
+     the workflow's header explains why). A first step fast-forwards the
+     brko7/Plugins fork's main over SSH with the `REGISTRY_FORK_DEPLOY_KEY`
+     secret (a write deploy key on the fork only), because the PAT can't bring
+     upstream's workflow-file changes into the fork. It is an explicit dispatch because
+     `workflow_run` doesn't fire for tag-associated runs (#43).
+6. **Manual**: wait for the Dispatcharr/Plugins maintainer to merge that PR
+   (details: [REGISTRY.md](REGISTRY.md)). Once merged, the registry re-publishes
+   the zip and every Dispatcharr install picks it up on its ~6h registry refresh.
 
 ## Reproducibility is load-bearing
 
@@ -60,3 +68,7 @@ If auto-tag misfires, or you need to rebuild an existing tag:
 
 `release.yml` hard-fails if the tag doesn't match `pyproject.toml` at that
 commit, so a mistyped tag can't publish a mismatched zip.
+
+If the registry PR doesn't open (e.g. the token expired), re-run it with
+`gh workflow run registry-pr.yml -R brko7/reservoarr -f tag=vX.Y.Z`, or open it
+by hand as described in [REGISTRY.md](REGISTRY.md).

@@ -12,6 +12,10 @@ This doc covers ongoing maintenance: how to push new versions to the registry, w
 
 ## Updating the registry for a new reservoarr release
 
+This is automated: `release.yml`'s last step dispatches `registry-pr.yml`, which
+opens the bump PR (see [RELEASING.md](RELEASING.md)). Only the upstream merge is
+manual. If the workflow is broken, the manual equivalent is:
+
 1. Cut the reservoarr release first (`vX.Y.Z` tag, `release.yml` builds the zip).
 2. Fork or update your fork of [Dispatcharr/Plugins](https://github.com/Dispatcharr/Plugins).
 3. Edit `plugins/reservoarr/plugin.json` — bump `version` to the new value.
