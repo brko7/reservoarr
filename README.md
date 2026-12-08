@@ -124,9 +124,9 @@ These are the failure modes real users have hit. Each lists what to check first.
 
 ### "This plugin has no configurable settings"
 
-The plugin is enabled but failed to load (older Dispatcharr versions show no Settings button instead). Up to 6.10.1 that happens whenever it can't install `reservoarr.py` in `/data/reservoarr/` ([discussion #69](https://github.com/brko7/reservoarr/discussions/69)). Update: 6.10.2 installs it in more cases, and where it can't, the plugin page says what is wrong and how to fix it.
+The plugin is enabled but failed to load (older Dispatcharr versions show no Settings button instead). Up to 6.10.1 that happens whenever it can't install `reservoarr.py` in `/data/reservoarr/` ([discussion #69](https://github.com/brko7/reservoarr/discussions/69)). Update: newer versions install it in more cases, and where they can't, the plugin page says what is wrong and how to fix it.
 
-If you can't update, or 6.10.2 shows this too, the reason is in Dispatcharr's log (replace `dispatcharr` with your container's name):
+If you can't update, or a newer version shows this too, the reason is in Dispatcharr's log (replace `dispatcharr` with your container's name):
 
 ```sh
 docker logs dispatcharr 2>&1 | grep -A 30 "Failed to load plugin"
@@ -138,7 +138,7 @@ docker logs dispatcharr 2>&1 | grep -A 30 "Failed to load plugin"
    docker exec -u root dispatcharr sh -c 'mkdir -p /data/reservoarr && chown -R --reference=/data/plugins /data/reservoarr'
    ```
 
-2. **Still `Operation not permitted` after that.** The storage refuses `chmod` even to the owner: a ZFS dataset with restricted ACLs (TrueNAS), or a network share. 6.10.2 doesn't need `chmod`. On older versions only a change on the storage side helps.
+2. **Still `Operation not permitted` after that.** The storage refuses `chmod` even to the owner: a ZFS dataset with restricted ACLs (TrueNAS), or a network share. Versions after 6.10.1 don't need `chmod`. On older ones only a change on the storage side helps.
 3. **Anything else:** open an issue with the traceback.
 
 ### "Stream still dies on prime-time gaps"
