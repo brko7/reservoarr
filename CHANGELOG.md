@@ -8,7 +8,7 @@ Keyframes go out the way the source sent them, without a second copy of the vide
 
 - **The problem.** On 6.10.1, with a clean log and `drift=+0.0s` throughout, iMPlayer dropped frames with a slight judder on a channel that plays smoothly on Dispatcharr's own ffmpeg profile. That profile judders too with only `-bsf:v dump_extra=freq=keyframe` added, and reservoarr still does with AAC audio instead of AC3. reservoarr has always used that filter, so that a player joining mid-stream finds SPS/PPS at the next keyframe. But it puts its copy at the very front of the keyframe, ahead of the access unit delimiter if the source has them, and the delimiter must come first in a frame. ExoPlayer, which many Android players are built on, cuts H.264 frames at the delimiter, so the copy ends up at the end of the frame before. The copy is also the one from the start of the tune: after the channel changes its encoder settings, every keyframe carries the old SPS/PPS and then the right ones.
 
-  What is not known: why iMPlayer drops frames on it (we don't have it here, and ffmpeg decodes the same pictures from both versions), and whether this is all of the reporter's judder. Where ffmpeg's 500KB probe finds no SPS (`unspecified size` in the log), the filter adds nothing for the whole tune, and some of their earlier tunes were like that.
+  The reporter ran this version's `reservoarr.py` before the release, on the same channel: no judder. Why iMPlayer drops frames on the copy is not known; we don't have it here, and ffmpeg decodes the same pictures from both versions. Where ffmpeg's 500KB probe finds no SPS (`unspecified size` in the log), the filter adds nothing for the whole tune, so on 6.10.3 and earlier the same channel can judder on one tune and not on the next.
 
 - **The change.** The filter is off. The video is copied, so the source's own SPS/PPS are there. To an H.264 IDR frame that has none, ffmpeg's mpegts muxer adds the ones its probe found, after the delimiter (ffmpeg 5.1.11, and 6.0 or later). Invariant #4 is now about the result, not the filter.
 
@@ -20,7 +20,7 @@ Keyframes go out the way the source sent them, without a second copy of the vide
 
 - **Plugin.** The two CodeQL exceptions from 6.10.3 are gone, at the registry's request: it is making that rule non-blocking, and a leftover exception would still need a manual review.
 
-- **Tests.** Unit (414 → 418): the filter is in the command only with `RESV_DUMP_EXTRA=1`. e2e: new `tests/e2e/test_keyframe_headers.py` checks in reservoarr's output that every frame starts with its delimiter and every keyframe has one SPS and one PPS, also where the source has them on every fourth keyframe only; both cases fail on 6.10.3. Not tested: a real Dispatcharr, Plex, or any Android player.
+- **Tests.** Unit (414 → 418): the filter is in the command only with `RESV_DUMP_EXTRA=1`. e2e: new `tests/e2e/test_keyframe_headers.py` checks in reservoarr's output that every frame starts with its delimiter and every keyframe has one SPS and one PPS, also where the source has them on every fourth keyframe only; both cases fail on 6.10.3. Not tested: Plex, or any Android player other than iMPlayer.
 
 ## [6.10.3] — 2026-12-08
 
