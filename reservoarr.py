@@ -11,8 +11,9 @@ Pacing is done HERE, not with ffmpeg -re: the provider's streams carry
 occasional corrupt packets with garbage DTS values, and -re sleeps on them
 (observed 25s output freeze with a full reservoir). Release is executed as
 sleeps in Python, paced on the content time each slice carries: the parser's
-PCR clock, which drops a garbage sample instead of sleeping on it, bounded by
-the slice's byte-rate time at bytes-per-PCR-second measured on ingest. Pacing
+PCR clock, which drops a garbage sample instead of sleeping on it, and lets
+one that gets through add about a quarter of a second to the time its bytes
+take at the content rate, the bytes-per-PCR-second measured on ingest. Pacing
 on bytes alone fed a VBR channel below realtime whenever it ran denser than
 its 90s average (6.6.0). v5 paced against the measured *arrival* rate, which squandered
 the CDN's per-connection front-load burst (released at 5-7 Mbps chasing the
@@ -86,9 +87,12 @@ FLOOR = float(FLOOR_REQUESTED) if FLOOR_OK else 1.0
 RATE_WINDOW_S = 120.0                                                 # arrival-rate fallback window
 RATE_FLOOR = 125_000                                                  # 1 Mbps floor (bytes/s)
 STATS_EVERY_S = 15.0
-CHARGE_BOUND = 4.0                                                    # content time trusted within 1/4..4x the byte-rate time
-CONTENT_STALE_S = 1.0                                                 # byte-rate time without a PCR advance: stuck clock
-TRUE_UP_MAX_S = 0.25                                                  # most one true-up may add to the byte-rate charge
+# Most a PCR step may claim over the byte-rate time of its bytes, or over the
+# channel's usual PCR step where that is longer: about what one garbage PCR can
+# cost. There is no bound the other way. 6.6.0 to 6.10.0 also held the
+# step to 1/4..4x the byte-rate time, and a keyframe many times its share of the
+# bitrate was charged more than it plays for: 1-5% under realtime, for good.
+PCR_STEP_OVER_S = 0.25
 # Time the release fell behind its pace (a dry reservoir, a write that blocked)
 # is owed to the player. Up to OWED_LINE_S goes out as fast as data comes in.
 # Past that, all of it used to be written off, so a dry spell's seconds were lost to
@@ -511,12 +515,15 @@ def packet_pcr(buf_, i):
 class TsParser:
     """Observes the ingest byte stream at TS-packet level. Two jobs:
 
-    1. PCR clock: bytes-per-PCR-second is the content's true byte rate -
-       the pacing reference. Garbage PCRs (the CDN corruption family that
-       freezes -re) are rejected by a plausibility window on the wrap-aware
-       delta; a wedged chain re-anchors after a run of rejects. The cum_pcr
-       clock plus (fed, cum_pcr) marks also give the cushion in real
-       seconds of media instead of a byte estimate.
+    1. PCR clock: bytes-per-PCR-second is the content's true byte rate.
+       Garbage PCRs (the CDN corruption family that freezes -re) are
+       rejected by a plausibility window on the wrap-aware delta; a wedged
+       chain re-anchors after a run of rejects. Two clocks run on it, and
+       each mark holds both at a stream offset. cum_pcr, the accepted steps
+       as they are, gives the cushion in real seconds of media instead of a
+       byte estimate. pace_s is what the release is paced on: the same steps,
+       each bounded (PCR_STEP_OVER_S), plus the stretches cum_pcr leaves out
+       because no PCR step covers them, at the byte rate.
     2. Continuity counters per PID: telemetry only in v6 (counted, logged,
        never acted on) - evidence first, actions later.
 
@@ -537,8 +544,11 @@ class TsParser:
         self.pcr_disc = 0
         self.pcr_back = 0                                             # backward PCR jumps (CDN overlap-replay signal)
         self.cum_pcr = 0.0
+        self.pace_s = 0.0                                             # the pacing clock at pace_at, the last PCR it took in
+        self.pace_at = 0
+        self.held_rate = None                                         # content rate from before a step that was cut, for the next mark
         self.rate_marks = deque()                                     # (fed, cum_pcr), ~90s content span
-        self.cush_marks = deque()                                     # (fed, cum_pcr), popped as released
+        self.cush_marks = deque()                                     # (fed, cum_pcr, pace_s or None), popped as released
         self.pmt_pid = None
         self.first_rap = None                                         # stream offset of the first video random-access packet
         self.tables = {}                                              # pid -> packets of the last whole PAT/PMT before first_rap
@@ -643,12 +653,14 @@ class TsParser:
         pcr = pcr_seconds(buf_, i)
         if self.last_pcr is None:
             self.last_pcr = pcr
+            self._mark(i)
             return
         if pcr == self.last_pcr:                                      # duplicate packet (legal): not garbage
             return
         if disc:
             self.pcr_disc += 1
             self.last_pcr = pcr                                       # legal jump: re-anchor, no cum advance
+            self._mark(i)
             return
         raw = pcr - self.last_pcr                                     # signed: small negatives = real rewind,
         if -TS_WRAP_S / 2 < raw < -0.5:                               # large negatives = wrap aliasing (ignore)
@@ -660,12 +672,8 @@ class TsParser:
             self.reject_run = 0
             self.cum_pcr += delta
             self.last_pcr = pcr
-            # Keyed on the end of this packet, not of the chunk it came in:
-            # a chunk is 94KB, 0.75s of a 1 Mbps channel, and the pacer
-            # trues up to these marks (6.6.0).
-            mark = (self.base + i + 188, self.cum_pcr)
-            self.rate_marks.append(mark)
-            self.cush_marks.append(mark)
+            self._mark(i, delta)
+            self.rate_marks.append((self.pace_at, self.cum_pcr))
             rm = self.rate_marks
             while len(rm) > 2 and self.cum_pcr - rm[0][1] > 90.0:
                 rm.popleft()
@@ -675,6 +683,37 @@ class TsParser:
             if self.reject_run > 25:                                  # chain wedged on an accepted garbage
                 self.last_pcr = pcr                                   # sample: re-anchor on the live values
                 self.reject_run = 0
+                self._mark(i)
+
+    def _mark(self, i, delta=None):
+        """Advance the pacing clock to the PCR packet at i and put a mark there.
+        `delta` is the PCR step since the last accepted one, None where the
+        chain broke (a new connection, a discontinuity flag, a re-anchor): the
+        bytes since the last mark then count at the byte rate."""
+        # Keyed on the end of this packet, not of the chunk it came in: a chunk
+        # is 94KB, 0.75s of a 1 Mbps channel, and the pacer reads its position
+        # off these marks (6.6.0).
+        at = self.base + i + 188
+        rate = self.held_rate or self.content_rate()
+        self.held_rate = None
+        if rate:
+            step = byte_s = (at - self.pace_at) / rate
+            if delta is not None:
+                rm = self.rate_marks
+                usual = (rm[-1][1] - rm[0][1]) / (len(rm) - 1)        # or light stretches of a channel with sparse PCRs are cut
+                step = min(delta, max(byte_s, usual) + PCR_STEP_OVER_S)
+                if step < delta:
+                    # Likely garbage, and the content rate takes it in whole:
+                    # early in a tune that halves it, and the rejects up to the
+                    # re-anchor would be charged twice their time.
+                    self.held_rate = rate
+            self.pace_s += step
+        self.pace_at = at
+        if self.cum_pcr:                                              # unmeasurable before the first accepted step
+            # No pacing position before the content rate is known: there is
+            # nothing to price a break with, and a PCR that never settles would
+            # have every byte between its breaks count as 0s.
+            self.cush_marks.append((at, self.cum_pcr, self.pace_s if rate else None))
 
     def _psi(self, buf_, start, end, pid, pusi):
         if pusi:
@@ -788,16 +827,28 @@ class TsParser:
         the channel here, only the guess before PCR lock."""
         return CHUNK / (self.byte_rate() or RATE_FLOOR)
 
-    def released_pcr(self, released_total):
-        """Content position of the release: cum_pcr at the last mark at or
-        before released_total, or None if unmeasurable (pre-PCR-lock, or
-        right after a reconnect seam)."""
+    def positions(self, released_total):
+        """Where the release is on both clocks, off one read of the marks.
+        Content: cum_pcr at the last mark at or before released_total, or None
+        if unmeasurable (pre-PCR-lock, or right after a reconnect seam).
+        Pacing: pace_s interpolated by bytes between the marks around it, or
+        None before the content rate is known and with no mark past it yet,
+        at the end of a near-empty reservoir."""
         cm = self.cush_marks
         while len(cm) >= 2 and cm[1][0] <= released_total:
             cm.popleft()
         if not cm or cm[0][0] > released_total:
-            return None
-        return cm[0][1]
+            return None, None
+        o0, released_s, p0 = cm[0]
+        if p0 is None or len(cm) < 2:
+            return released_s, None
+        o1, _, p1 = cm[1]
+        if o1 <= released_total:                                      # the fetcher put it there since the loop above
+            return released_s, None
+        return released_s, p0 + (p1 - p0) * (released_total - o0) / (o1 - o0)
+
+    def released_pcr(self, released_total):
+        return self.positions(released_total)[0]
 
     def cushion_s(self, released_total):
         """Seconds of media in the reservoir, or None if unmeasurable."""
@@ -1467,17 +1518,20 @@ class Level(NamedTuple):
     cush_pcr: float | None                                            # cushion off the PCR clock, None if unmeasurable
     cush: float                                                       # cushion in seconds (PCR, else a byte estimate)
     released_s: float | None = None                                   # content position of the release, None if unmeasurable
+    pace_s: float | None = None                                       # the same on the pacing clock, None with no mark past it
 
 
 class Pacer:
     """Paces the release on the content time it carries (never ffmpeg -re:
-    invariant #1). Each slice is charged its byte-rate time at once, and
-    when the PCR clock moves past it, the charge is trued up to the content
-    time between the two marks, bounded to 1/4..4x the byte-rate time of the
-    bytes in between and to TRUE_UP_MAX_S over it, so a garbage PCR the
-    parser let through costs a quarter of a second at most. The content rate is a 90s average: bytes
-    alone ran a VBR channel under realtime whenever it was denser than that
-    average, down to ~40% of realtime when a drop in bitrate ended.
+    invariant #1). Each slice is charged how far it moves the release on the
+    parser's pacing clock, read between the PCR marks on either side of it, so
+    a keyframe's bytes go out in the time the keyframe plays for, however many
+    they are. A garbage PCR the parser let through costs a quarter of a second
+    or so (PCR_STEP_OVER_S). With no mark past the release yet, a slice is
+    charged its byte-rate time, and the next position corrects that. Bytes
+    alone will not do: the content rate is a 90s average, and a VBR channel ran
+    under realtime whenever it was denser than that, down to ~40% of realtime
+    when a drop in bitrate ended.
 
     Time the release falls behind its pace, while the reservoir is dry or a
     write blocks, is owed to the player: see OWED_LINE_S and PAYBACK_*."""
@@ -1494,22 +1548,27 @@ class Pacer:
         self.owed = 0.0                                               # seconds behind, once past OWED_LINE_S: paid back slower
         self.owed_at = 0.0                                            # when the last of it fell behind
         self.paid = 0.0                                               # of it paid back since then
-        self.mark = None                                              # content position charged up to, None = unanchored
-        self.pending = 0.0                                            # byte-rate time charged since the mark
+        self.mark = None                                              # pacing-clock position charged up to, None = unanchored
         self.released_total = 0                                       # bytes out of the reservoir at the last measure()
+        self.released_s = None                                        # content position at the last measure()
+        self.sent_s = 0.0                                             # content released, off the PCR clock
+        self.drift_from = None                                        # (monotonic ts, sent_s) at the end of the head start
 
     def measure(self, released_total):
         crate = self.parser.content_rate()
         rate = crate if crate is not None else self.reservoir.in_rate()
-        released_s = self.parser.released_pcr(released_total)
+        released_s, pace_s = self.parser.positions(released_total)
         cush_pcr = None if released_s is None else self.parser.cum_pcr - released_s
         cush = cush_pcr if cush_pcr is not None else self.reservoir.bytes / rate
         # More left than one slice since the last call: a flush. The content
-        # it skipped was never released, so it is not trued up.
+        # it skipped was never released, so it is not charged.
         if released_total - self.released_total > PACE_SLICE:
             self.mark = None
+        elif self.released_s is not None:
+            self.sent_s += released_s - self.released_s
         self.released_total = released_total
-        return Level(crate, rate, cush_pcr, cush, released_s)
+        self.released_s = released_s
+        return Level(crate, rate, cush_pcr, cush, released_s, pace_s)
 
     def pace(self, n, level):
         """Sleep off what releasing n more bytes costs: the content time they
@@ -1519,9 +1578,12 @@ class Pacer:
         # Plex gets its startup buffer fast; everything else of the CDN's
         # per-connection front-load burst stays banked in the reservoir.
         released_s = level.released_s
-        if (now - self.release_start < 15
-                and (released_s - self.start_s < HEADSTART_S if released_s is not None
-                     else self.headstart_bytes < 2560 * 1024)):
+        headstart = (now - self.release_start < 15
+                     and (released_s - self.start_s < HEADSTART_S if released_s is not None
+                          else self.headstart_bytes < 2560 * 1024))
+        if headstart or released_s is None or self.drift_from is None:
+            self.drift_from = (now, self.sent_s)
+        if headstart:
             self.headstart_bytes += n
             self.last = now                                           # the head start is no pause to pay back
             return
@@ -1534,30 +1596,18 @@ class Pacer:
         factor = release_factor(level.cush, now - self.release_start)
         if self.owed:                                                 # no floor under 1.0 while the player is owed
             factor = max(factor, PAYBACK_FACTOR if level.cush > PAYBACK_MIN_CUSHION_S else 1.0)
-        byte_s = n / level.rate
-        charge = byte_s                                               # content seconds this slice carries
-        if released_s is None:
-            self.mark = None                                          # unmeasurable: bytes alone
-        elif self.mark is None:
-            self.mark, self.pending = released_s, 0.0
-        else:
-            # PCR marks come every 20-100ms of content, a slice is ~12ms: most
-            # slices see no advance and keep their byte-rate charge.
-            self.pending += byte_s
-            advanced = released_s - self.mark
-            # A clock that did not move for CONTENT_STALE_S of bytes (a run of
-            # rejects, a lost PCR PID) is not trued up: they went out at the byte rate.
-            if advanced > 0:
-                if self.pending <= CONTENT_STALE_S:
-                    content_s = min(max(advanced, self.pending / CHARGE_BOUND), self.pending * CHARGE_BOUND,
-                                    self.pending + TRUE_UP_MAX_S)
-                    charge += content_s - self.pending
-                self.mark, self.pending = released_s, 0.0
+        charge = n / level.rate                                       # content seconds this slice carries
+        if level.pace_s is not None:
+            if self.mark is not None:
+                charge = level.pace_s - self.mark                     # under 0 after byte-rate charges that were too high
+            self.mark = level.pace_s
+        elif self.mark is not None:
+            self.mark += charge
         self.debt += charge / factor
         if factor > 1.0 and self.owed:
             # Content released at the factor takes 1/factor of its time: the
-            # rest is what the player gets back.
-            paid = min(charge * (1.0 - 1.0 / factor), self.owed)
+            # rest is what the player gets back. A correction gives nothing back.
+            paid = min(max(charge, 0.0) * (1.0 - 1.0 / factor), self.owed)
             self.owed -= paid
             self.paid += paid
         self.debt -= now - self.last
@@ -1590,6 +1640,16 @@ class Pacer:
         out as fast as data comes in. A dry spell still going is not counted
         until the release resumes."""
         return self.owed + max(-self.debt, 0.0)
+
+    def drift(self):
+        """Content released since the head start minus the time that took: how
+        far the player's lead has moved. Off the PCR clock and the wall clock,
+        not off what was charged: the pacer that ran 1% slow from 6.6.0 to
+        6.10.0 was on time by its own books."""
+        if self.drift_from is None:
+            return 0.0
+        since, sent_s = self.drift_from
+        return self.sent_s - sent_s - (time.monotonic() - since)
 
 
 class CorruptionDetector:
@@ -2007,11 +2067,11 @@ class Stream:
             if timeline and now - timeline.saved_at >= TS_SAVE_EVERY_S:
                 timeline.save(time.time())
             if now - last_stats >= STATS_EVERY_S:
-                self.report(level, out_since_stats / (now - last_stats), pacer.behind())
+                self.report(level, out_since_stats / (now - last_stats), pacer.behind(), pacer.drift())
                 out_since_stats = 0
                 last_stats = now
 
-    def report(self, level, orate, behind):
+    def report(self, level, orate, behind, drift):
         p, res = self.parser, self.reservoir
         src = "pcr" if level.cush_pcr is not None else "byte"
         vholes, aholes = p.take_holes_pct()
@@ -2022,7 +2082,8 @@ class Stream:
             f"pcrrej={p.pcr_rejects} disc={p.pcr_disc} sync={p.sync_losses} "
             f"pcr_back={p.pcr_back} vholes={vholes}% aholes={aholes}% "
             f"dry={res.take_dry(max(DRY_SPELL_MIN_S, 2 * p.chunk_s())):.1f}s "
-            f"maxgap={self.upstream.take_max_gap():.1f}s owed={behind:.1f}s",
+            f"maxgap={self.upstream.take_max_gap():.1f}s owed={behind:.1f}s "
+            f"drift={round(drift, 1) + 0.0:+.1f}s",                   # + 0.0: no "-0.0"
             stderr=False)
         if self.decode:
             n = self.decode.take_window_errors()

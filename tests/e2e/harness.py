@@ -62,7 +62,7 @@ class Run:
         """Parse the delaybuf.log telemetry lines into dicts.
         Format: cushion=Ns(pcr) buf=…MB out=…Mbps in=…Mbps crate=…Mbps in_total=…MB
                 reconnects=N ccerr=N pcrrej=N disc=N sync=N pcr_back=N vholes=N% aholes=N%
-                dry=…s maxgap=…s owed=…s
+                dry=…s maxgap=…s owed=…s drift=±…s
         """
         pat = re.compile(
             r"cushion=(?P<cushion>\d+)s\((?P<src>pcr|byte)\)\s+"
@@ -80,6 +80,7 @@ class Run:
             r"(?:\s+vholes=(?P<vholes>\d+)%\s+aholes=(?P<aholes>\d+)%)?"
             r"(?:\s+dry=(?P<dry>[\d.]+)s\s+maxgap=(?P<maxgap>[\d.]+)s)?"
             r"(?:\s+owed=(?P<owed>[\d.]+)s)?"
+            r"(?:\s+drift=(?P<drift>[+-][\d.]+)s)?"
         )
         out = []
         for line in self.log_file.read_text().splitlines():

@@ -200,11 +200,11 @@ def test_stats_window_logs_raw_error_count_when_nonzero(tmp_path):
     stream = resv.Stream("http://offline/x", "ua")
     stream.decode = resv.DecodeMonitor(now=time.monotonic())
     pacer = resv.Pacer(stream.parser, stream.reservoir)
-    stream.report(pacer.measure(0), 0.0, pacer.behind())
+    stream.report(pacer.measure(0), 0.0, pacer.behind(), pacer.drift())
     assert "decoder error lines" not in log_text(tmp_path)
     stream.decode.observe(FRAME, time.monotonic())                  # inside the grace: still raw-counted
     stream.decode.observe(MB, time.monotonic())
-    stream.report(pacer.measure(0), 0.0, pacer.behind())
+    stream.report(pacer.measure(0), 0.0, pacer.behind(), pacer.drift())
     assert "decode monitor: 2 decoder error lines this window" in log_text(tmp_path)
     assert stream.decode.take_window_errors() == 0
 

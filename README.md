@@ -105,7 +105,7 @@ tail -F /data/scripts/logs/delaybuf.log | grep "cushion="
 You should see one stats line per active stream every 15 seconds. The shape is:
 
 ```
-2026-06-21T10:03:33+0000 [500004175] cushion=27s(pcr) buf=15.5MB out=4.66Mbps in=4.96Mbps crate=4.80Mbps in_total=1843MB reconnects=0 ccerr=0 pcrrej=0 disc=0 sync=0 pcr_back=0 vholes=0% aholes=0% dry=0.0s maxgap=0.2s
+2026-06-21T10:03:33+0000 [500004175] cushion=27s(pcr) buf=15.5MB out=4.66Mbps in=4.96Mbps crate=4.80Mbps in_total=1843MB reconnects=0 ccerr=0 pcrrej=0 disc=0 sync=0 pcr_back=0 vholes=0% aholes=0% dry=0.0s maxgap=0.2s owed=0.0s drift=+0.0s
 ```
 
 **Healthy after ~60s:**
@@ -142,7 +142,8 @@ Dispatcharr's dev builds have "Experimental ingest buffer detection" (Settings �
 
 1. **Before 6.10.0, every dry spell over 2s.** When the provider stalled for longer than the cushion, the reservoir ran dry, and the provider's catch-up burst then refilled the cushion instead of reaching the player. `cushion=` looked healthy again while the player, and the budget, stayed that many seconds behind for good, until the channel switched ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Look for `dry=` above `0.0s` on the lines around a drop; the cushion has often refilled by the next line. Update: 6.10.0 pays those seconds back (`owed=` on the stats line, [docs/TELEMETRY.md](docs/TELEMETRY.md)).
 2. **`RESV_FLOOR` under `1.0`.** The floor feeds the stream below realtime on purpose, which drains the budget: at `0.97`, all 6s in about 200s. Remove it.
-3. If neither fits, with `dry=0.0s` and `owed=0.0s` while the budget still trickles down, please open an issue with those lines and Dispatcharr's `channel_buffering` event.
+3. **6.6.0 to 6.10.0, on channels with large keyframes.** The release ran 1–5% slower than realtime all the time, so the budget trickled down at a steady rate, all 6s in about 10 minutes at 1%, with `dry=0.0s` and `owed=0.0s` on every line and the cushion slowly growing ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Update: 6.10.1 releases at realtime whatever the size of the keyframes.
+4. If none of these fits, please open an issue with the stats lines around a drop and Dispatcharr's `channel_buffering` event. `drift=` (6.10.1) is the field to look at: if it holds, the time is lost after reservoarr; if it falls steadily, [docs/TELEMETRY.md](docs/TELEMETRY.md) says when that means reservoarr is too slow.
 
 ### "Cushion never reaches the target"
 
@@ -154,19 +155,20 @@ Dispatcharr's dev builds have "Experimental ingest buffer detection" (Settings �
 
 ### "Micro-stutters every so often, the log looks healthy"
 
-The picture freezes for a moment every so often, the player's own buffer reads near empty, and `delaybuf.log` looks healthy, every error counter at zero. Two causes, both fixed:
+The picture freezes for a moment every so often, the player's own buffer reads near empty, and `delaybuf.log` looks healthy, every error counter at zero. Three causes, all fixed:
 
 - **Before 6.6.0, on every channel whose bitrate varies.** The release ran at `crate`, a 90s average, so content denser than the average reached the player slower than realtime, and lighter content faster. Ordinary swings cost a player a few seconds of buffer at a time; when a drop in bitrate ends, the player gets as little as 40% of realtime for up to a minute. In the log, `crate` slides steadily for 90s with `vholes=0%`, the cushion falls to 0 while it does, and once the bitrate comes back `buf` grows faster than `cushion` while `out` stays near the low `crate` ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). No setting fixes it: update.
+- **From 6.6.0 to 6.10.0, on channels with large keyframes.** Each keyframe was held back longer than it plays for, and the stream ran 1–5% slower than realtime for good: a small player buffer runs empty every few minutes while the cushion slowly grows. No setting fixes it: update to 6.10.1.
 - **Fed below realtime to bank cushion.** Compare `out=` with `crate=` over several minutes: if `out` stays 3–5% under `crate` (e.g. `out=8.10Mbps crate=8.47Mbps`), reservoarr is feeding the player slower than realtime to bank cushion, and every second it banks comes out of the player's buffer ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Before 6.5.0 it always did this after the first 45s while the cushion was under `RESV_TARGET_S`: a client with a small live buffer (Channels, TiviMate) stutters until the cushion reaches the target, and again after every gap that drains it.
 
-For the second:
+For the last one:
 
 1. On 6.5.0 or later: remove `RESV_FLOOR` from the profile, or set it to `1.0`.
 2. On an older release: update, or add `RESV_GRACE_S=inf` to the profile parameters (see [where settings go](docs/TUNABLES.md#where-settings-go)), which keeps the floor at `1.0` for the whole stream. The pacer of those releases still runs 1–4% under realtime, depending on the bitrate (~2% at 8 Mbps); 6.5.0 fixes that too.
 
 Lowering `RESV_TARGET_S` also stops it, but releases everything above the new target at up to 1.15×, so reservoarr keeps only that much.
 
-If neither fits, check delivery from upstream. Since 6.7.0 the stats line has `dry=` and `maxgap=`: on the window with the freeze, values above healthy mean the data did not arrive; both flat means the release or something downstream ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
+If none of these fits, check delivery from upstream. Since 6.7.0 the stats line has `dry=` and `maxgap=`: on the window with the freeze, values above healthy mean the data did not arrive; both flat means the release or something downstream ([docs/TELEMETRY.md](docs/TELEMETRY.md)).
 
 ### "ccerr or sync errors keep climbing"
 
@@ -208,9 +210,9 @@ Open a [Discussion](https://github.com/brko7/reservoarr/discussions) with:
 
 ## How it works
 
-Pacing happens in the wrapper, not in ffmpeg. The reservoir fetches upstream bytes eagerly while a controller releases them to ffmpeg in **content time**: each slice goes out at the stream's PCR content rate (bytes per second of media time) and is trued up to the content it carries at every PCR, so a channel whose bitrate varies still reaches the player in realtime. The controller holds a ~30s cushion. The CDN's per-connection front-load burst banks the cushion; gaps shorter than the cushion drain it without the player ever noticing. A longer gap runs the reservoir dry, and the player falls behind by that much; when the CDN then sends its backlog, those seconds go to the player first, at 1.5× and only out of the cushion above 3s, and the rest refills the cushion (6.10.0).
+Pacing happens in the wrapper, not in ffmpeg. The reservoir fetches upstream bytes eagerly while a controller releases them to ffmpeg in **content time**: each slice takes as long as the media it carries plays for, read off the stream's PCRs on either side of it, so a channel whose bitrate varies, or whose keyframes are many times the size of its other frames, still reaches the player in realtime. The controller holds a ~30s cushion. The CDN's per-connection front-load burst banks the cushion; gaps shorter than the cushion drain it without the player ever noticing. A longer gap runs the reservoir dry, and the player falls behind by that much; when the CDN then sends its backlog, those seconds go to the player first, at 1.5× and only out of the cushion above 3s, and the rest refills the cushion (6.10.0).
 
-Why pace here and not with `ffmpeg -re`: the provider's streams carry occasional corrupt packets with garbage DTS values, and `-re` sleeps on them (observed 25s output freeze with a full reservoir). The PCR clock reservoarr paces on is filtered: a garbage sample is rejected by a plausibility window and the chain re-anchors, and the content time charged between two PCRs is held to ¼–4× the byte-rate time of the bytes in between and to 0.25s over it, so one that slips through costs at most a quarter of a second, not a 25s sleep.
+Why pace here and not with `ffmpeg -re`: the provider's streams carry occasional corrupt packets with garbage DTS values, and `-re` sleeps on them (observed 25s output freeze with a full reservoir). The PCR clock reservoarr paces on is filtered: a garbage sample is rejected by a plausibility window and the chain re-anchors, and a step from one PCR to the next counts for at most 0.25s more than its bytes take at the average content rate, so one that slips through costs about a quarter of a second, not a 25s sleep.
 
 Three watchdogs ride alongside (and if ffmpeg dies on its own, the stream ends so Dispatcharr can retry):
 
@@ -231,7 +233,7 @@ Deeper reading:
 
 ```bash
 just venv       # one-time: create .venv with pytest + ruff + pytest-xdist
-just fixture    # generate fixtures/synth.ts (deterministic, ~2s)
+just fixture    # generate the fixtures/*.ts the tests use (~20s)
 just test       # unit tests (~1s)
 just e2e        # synthetic end-to-end (~90s wall-clock with xdist -n auto)
 just all        # lint + unit + e2e
@@ -249,6 +251,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR, and [docs/RELEASING.
 |---|---|
 | `tools/cdn_sim.py` | HTTP server that replays a TS file with the IPTorrents-IPTV delivery shape: front-load burst, stall windows, forced EOF, CC-field corruption injection. |
 | `tools/make_synth_ts.sh` | Generates the deterministic synthetic MPEG-TS fixture (testsrc2 + sine → H.264 + AC3 with PCR). Used by CI. |
+| `tools/make_vbr_ts.sh`, `tools/make_keyframe_ts.sh` | Generate the fixtures synth.ts cannot stand in for: a bitrate that drops and comes back, and keyframes of ~1.6s of the stream's bytes. Used by CI. |
 | `tools/make_corrupt_ts.py` | Standalone CC-corruption generator (alternative to cdn_sim's in-band injection). |
 | `tools/parsecheck.py` | Feeds a captured TS file through `TsParser` and compares the PCR-derived duration/rate to ffprobe truth. Useful for validating real CDN captures. |
 | `tools/smoke_channel.sh` | Manual ops: tune a Dispatcharr channel end-to-end through the proxy and dump the reservoir telemetry. Parameterized via env (`HOST`, `CONTAINER`, `PROXY_BASE`, `LOG_PATH`) — not CI-runnable. |

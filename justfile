@@ -2,7 +2,7 @@
 #
 # Quick start:
 #   just venv       # create .venv with dev deps
-#   just fixture    # generate fixtures/synth.ts (~2s)
+#   just fixture    # generate the fixtures/*.ts the tests use (~20s)
 #   just test       # unit tests (fast, no ffmpeg)
 #   just e2e        # synthetic end-to-end (needs ffmpeg + fixture)
 #   just all        # lint + unit + e2e
@@ -56,13 +56,14 @@ lint: venv syntax version-check
     @{{ruff}} check .
 
 # Generate the deterministic synthetic TS fixture (180s, ~54MB, H.264 + AC3, with PCR)
-# and the VBR one (145s, ~50MB, 3 -> 1 -> 3 Mbps).
+# the VBR one (145s, ~50MB, 3 -> 1 -> 3 Mbps) and the large-keyframe one (120s, ~27MB).
 # Provider-independent — CI uses this, not a captured stream.
 fixture:
     @test -n "{{ffmpeg_bin}}" || (echo "ERROR: ffmpeg not found in PATH"; exit 1)
     @mkdir -p fixtures
     @bash tools/make_synth_ts.sh fixtures/synth.ts
     @bash tools/make_vbr_ts.sh fixtures/vbr.ts
+    @bash tools/make_keyframe_ts.sh fixtures/keyframes.ts
 
 # Unit tests only (no ffmpeg, no subprocesses).
 test: venv
