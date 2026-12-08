@@ -1,8 +1,9 @@
 # Releasing
 
 Maintainer guide for cutting a reservoarr release. The pipeline is automated
-from squash-merge to published zip and the registry bump PR; only the upstream
-merge of that PR stays manual.
+from squash-merge to published zip and the registry bump PR, which the registry
+normally merges by itself. **Merging a `vX.Y.Z — …` PR ships it to every
+install:** there is usually no later point at which to stop it.
 
 ## The flow
 
@@ -34,9 +35,10 @@ merge of that PR stays manual.
      secret (a write deploy key on the fork only), because the PAT can't bring
      upstream's workflow-file changes into the fork. It is an explicit dispatch because
      `workflow_run` doesn't fire for tag-associated runs (#43).
-6. **Manual**: wait for the Dispatcharr/Plugins maintainer to merge that PR
-   (details: [REGISTRY.md](REGISTRY.md)). Once merged, the registry re-publishes
-   the zip and every Dispatcharr install picks it up on its ~6h registry refresh.
+6. The registry's bot merges that PR once its checks pass, usually within about
+   5 minutes. Check that it did: some cases wait for a maintainer
+   ([REGISTRY.md](REGISTRY.md)). Once merged, the registry re-publishes the zip
+   and every Dispatcharr install picks it up on its ~6h registry refresh.
 
 ## Reproducibility is load-bearing
 
