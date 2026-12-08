@@ -8,7 +8,7 @@ The Dispatcharr plugin loads even when it can't install its script, and its page
 
 - **The problem.** When the plugin could not put `reservoarr.py` into `/data/reservoarr/`, it failed to load. Dispatcharr 0.34.1 then shows "This plugin has no configurable settings", with the reason only in the container log. It also failed where the install was possible: after copying the script it set the file's date and mode, which Linux allows only to the owner, and some storage refuses `chmod` even to the owner (ZFS datasets with `aclmode=restricted`, as on TrueNAS). Both give the error in #69, `Operation not permitted: '/data/reservoarr/reservoarr.py'`; which of the two it was there is not known.
 
-- **The change.** The script is written to a new file that is created executable, then renamed over the old one, so the install no longer needs `chmod`. A copy that fails halfway (a full disk) leaves the old script as it was; before, it left a broken one. Where the folder allows no new file, or the script can't be replaced, it is written in place as before. A script that has lost its execute permission is installed again. A symlink at `/data/reservoarr/reservoarr.py` is replaced by the script; before, the script was written to the link's target.
+- **The change.** The script is written to a new file that is created executable, then renamed over the old one, so the install no longer needs `chmod`. A copy that fails halfway (a full disk) leaves the old script as it was; before, it left a broken one. Where the folder allows no new file, or the script can't be replaced, it is written in place as before. A script that has lost its execute permission is installed again. If `/data/reservoarr/reservoarr.py` is a symlink, the rename replaces the link; before, the script was written to the link's target.
 
   If the install still fails, the plugin loads, and the first thing on its page is the error, what to do about it with the real user and group IDs, and whether channels keep running on the version already installed. The same text goes to the container log. This includes storage where no file can be executed (a `noexec` mount), where 6.10.1 installed the script and every channel then failed. **Generate Stream Profile** tries the install again and creates no profile while there is no script to point it at.
 
@@ -16,7 +16,7 @@ The Dispatcharr plugin loads even when it can't install its script, and its page
 
   The plugin page and the docs now give the right place for the generated profile: Settings → Stream Profiles.
 
-- **Tests.** New `tests/unit/test_plugin.py` (372 → 412), the first tests for the plugin. 24 of the 40 fail on 6.10.1. Also run from the zip in a Linux container, as user 568 on files owned by root: it installs wherever the folder or the script is writable, and otherwise the command on the page, followed by a reload, fixes it. Not tested: a real ZFS dataset with restricted ACLs, and the page in a running Dispatcharr.
+- **Tests.** New `tests/unit/test_plugin.py` (372 → 414), the first tests for the plugin. 24 of the 42 fail on 6.10.1. Also run from the zip in a Linux container, as user 568 on files owned by root: it installs wherever the folder or the script is writable, and otherwise the command on the page, followed by a reload, fixes it. Not tested: a real ZFS dataset with restricted ACLs, and the page in a running Dispatcharr.
 
 ## [6.10.1] — 2026-12-08
 

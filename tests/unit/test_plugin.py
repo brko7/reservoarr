@@ -220,10 +220,23 @@ def test_upgrade_with_nothing_writable_keeps_the_old_script(box):
     box.assert_still_old()
 
 
-@pytest.mark.parametrize("code", [errno.EPERM, errno.EBUSY])
+def test_writable_script_in_a_read_only_folder(box, monkeypatch):
+    """The folder is mounted read-only, the script is a writable bind mount in it."""
+    real_open = os.open
+
+    def read_only(path, flags, *a, **k):
+        if flags & os.O_CREAT and not os.path.exists(path):
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), path)
+        return real_open(path, flags, *a, **k)
+    box.old_install()
+    monkeypatch.setattr(os, "open", read_only)
+    box.assert_current(box.load())
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EBUSY, errno.EXDEV])
 def test_script_that_cannot_be_replaced_is_written_in_place(box, monkeypatch, code):
     """EBUSY: reservoarr.py is itself a bind mount. EPERM: a sticky folder and
-    someone else's script."""
+    someone else's script. EXDEV: a union filesystem."""
     def refused(src, dst):
         raise OSError(code, os.strerror(code), src, None, dst)
     box.old_install()

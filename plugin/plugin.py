@@ -184,7 +184,7 @@ class Plugin:
             # is a bind mount), or new files can't be executable here. The script
             # that is there may still be writable. Not for a full disk: writing in
             # place empties the old script first.
-            if (e.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY)
+            if (e.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS, errno.EXDEV)
                     or not os.access(self.dst_script, os.W_OK)):
                 raise
             self._overwrite_script(code)
