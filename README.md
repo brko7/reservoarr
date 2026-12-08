@@ -31,7 +31,7 @@ If your provider streams cleanly and Plex stays happy, you don't need this.
 ### Option 1 — Dispatcharr plugin (recommended)
 
 1. **Install** the plugin: Dispatcharr → Plugins → **Find Plugins** → search `reservoarr` → Install.
-2. **Open** the plugin settings (Plugins → reservoarr).
+2. **Open** the plugin settings (Plugins → reservoarr). If it says "This plugin has no configurable settings", see [Troubleshooting](#troubleshooting).
 3. **(Optional)** tick **"Set as default Stream Profile"** if you want every channel to use it without per-channel assignment. Leave off if you only want it on a subset of channels.
 4. Click **Generate Stream Profile**. A profile named `reservoarr` appears in Settings → Stream Settings → Profiles.
 5. **Refresh** the Dispatcharr browser tab (the profile picker is cached client-side).
@@ -121,6 +121,25 @@ For end-to-end smoke testing of a specific channel from the command line, see `t
 ## Troubleshooting
 
 These are the failure modes real users have hit. Each lists what to check first.
+
+### "This plugin has no configurable settings"
+
+The plugin is enabled but failed to load (older Dispatcharr versions show no Settings button instead). Up to 6.10.1 that happens whenever it can't install `reservoarr.py` in `/data/reservoarr/` ([discussion #69](https://github.com/brko7/reservoarr/discussions/69)). Update: 6.10.2 installs it in more cases, and where it can't, the plugin page says what is wrong and how to fix it.
+
+If you can't update, or 6.10.2 shows this too, the reason is in Dispatcharr's log (replace `dispatcharr` with your container's name):
+
+```sh
+docker logs dispatcharr 2>&1 | grep -A 30 "Failed to load plugin"
+```
+
+1. **`Permission denied` or `Operation not permitted` on `/data/reservoarr`.** The folder or the script may belong to another user. This gives both to the owner of `/data/plugins`, normally the user Dispatcharr runs as. Then reload the plugin.
+
+   ```sh
+   docker exec -u root dispatcharr sh -c 'mkdir -p /data/reservoarr && chown -R --reference=/data/plugins /data/reservoarr'
+   ```
+
+2. **Still `Operation not permitted` after that.** The storage refuses `chmod` even to the owner: a ZFS dataset with restricted ACLs (TrueNAS), or a network share. 6.10.2 doesn't need `chmod`. On older versions only a change on the storage side helps.
+3. **Anything else:** open an issue with the traceback.
 
 ### "Stream still dies on prime-time gaps"
 
