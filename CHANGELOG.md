@@ -2,6 +2,18 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.12.1] — 2026-12-09
+
+The video no longer waits for missing audio. When a channel's audio stopped or had a hole, ffmpeg held the video back until the audio came back, for up to 10s: the output went quiet for as long as the hole, and where the audio did not come back, the picture ran 10s late for the rest of the tune. **This changes the ffmpeg command on every install.** No new tunables.
+
+- **The problem.** ffmpeg's muxer holds the packets of one stream until it has those of the others, for up to `max_interleave_delta`, 10s unless set, and reservoarr did not set it. Measured through the e2e pipeline (`cdn_sim`, reservoarr, ffmpeg 9.0.2), alike on the default profile and on `RESV_AUDIO_CODEC=aac` with `RESV_AUDIO_FILL_GAPS=1`. Audio that stopped 41s in: the output stopped for 10.0s and the player's lead stayed 10s down to the end. Holes of 2, 5 and 8s: the output stopped for 2, 5 and 8s, longer than Dispatcharr's default 6s Buffer Budget for the last. Nothing on the stats line showed it: ffmpeg went on reading, so `dry`, `owed` and `drift` stayed at 0. `RESV_AUDIO_FILL_GAPS` could not help, since `aresample` fills a hole only once the next audio arrives. 6.3.11 said audio that stops does not hold the video; that was measured on the finished file, which gets everything ffmpeg held when it exits.
+
+- **The change.** `-max_interleave_delta 1000000`: the muxer holds one stream for the other for 1s at most. 1s is the MPEG-TS buffer model's limit on how long data may wait in a decoder's buffer, so a compliant source needs no more reordering than that. Measured the same way: audio that stops, the output stops for 1.1s and the lead drops 1.0s; a 5s hole, 1.0s; a clean channel and the 300s audio jump as before, and no new ffmpeg warnings in any of them. 0.5s and 2s scaled the same way. 0 is not an option: it holds the video for as long as the audio is missing.
+
+- **What it costs.** With `RESV_AUDIO_FILL_GAPS=1`, the silence for a hole longer than 1s goes out after the video it belongs with, by up to the hole less 1s (4.2s for a 5s hole), where before the video waited for it. A source that sends its audio more than 1s behind its video is no longer reordered past 1s.
+
+- **Tests.** Unit (513 → 514): the option and its place in the command. e2e: new `test_the_video_goes_on_while_the_audio_is_missing`, audio that stops and a 6s hole, on the default profile and on AAC with fill, read from the output as it arrives and before the shutdown. The longest stop must stay under 3s, and the player's lead within 3s of where it was. All four cases fail on 6.12.0, at 6.0 to 10.1s. Not tested: Plex, Jellyfin, iMPlayer, or a real provider's audio dropout.
+
 ## [6.12.0] — 2026-12-09
 
 New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, codecs and audio layout again ([@carlomoretto27](https://github.com/carlomoretto27), [discussion #62](https://github.com/brko7/reservoarr/discussions/62)). With it off, nothing changes: the ffmpeg command is 6.11.0's. Below it, fixes from a review of the whole repository; of those, only the PCR one changes pacing, on a channel whose PCR moves to another PID.

@@ -81,6 +81,15 @@ def test_a_valid_codec_logs_nothing(tmp_path, capsys):
     assert "RESV_AUDIO_CODEC" not in journal(resv)
 
 
+def test_the_muxer_holds_one_stream_for_the_other_for_a_second_at_most(tmp_path):
+    """Unset, ffmpeg holds the video for missing audio up to 10s; 0 would hold
+    it for as long as the audio is missing (6.12.1)."""
+    cmd = load(tmp_path).FFMPEG_CMD
+    at = cmd.index("-max_interleave_delta")
+    assert cmd[at + 1] == "1000000"
+    assert cmd.index("-f") < at < cmd.index("pipe:1"), "an output option: after -f, before the output"
+
+
 def test_fill_gaps_is_opt_in(tmp_path):
     assert "-af" not in load(tmp_path).FFMPEG_CMD
 
