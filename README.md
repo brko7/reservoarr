@@ -195,6 +195,10 @@ Motion is slightly jerky from soon after the start and the player counts dropped
 
 Before 6.11.0, on tunes where ffmpeg found the video headers (SPS/PPS) right at the start, reservoarr put an extra copy of them ahead of every keyframe, in a place the H.264 and HEVC standards don't allow. iMPlayer drops frames on that ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Update to 6.11.0, and leave `RESV_DUMP_EXTRA` out of the profile. If it still judders, [open an issue](https://github.com/brko7/reservoarr/issues) with the first minute of `delaybuf.log` from that tune and the name of the player.
 
+### "The picture is broken up, but ccerr and sync stay at zero"
+
+Some providers send a TS that is clean at the packet level while the picture inside is damaged. `RESV_DECODE_MONITOR=1` decodes a copy of the video and logs `would-fire: decoded picture corruption` when it keeps coming out damaged. If the channel has a backup stream from another source, `RESV_CORRUPT_FAILOVER=1` hands it over: the process exits, and the next ones on that URL exit at once for 30s, so Dispatcharr uses up its retries and switches. Reservoarr cannot pick the stream itself; Dispatcharr does. Don't use it on channels with a single stream: Dispatcharr ends those ([docs/TUNABLES.md](docs/TUNABLES.md)).
+
 ### "ccerr or sync errors keep climbing"
 
 CC (continuity counter) errors flag genuine TS-packet damage. Some sources have a low baseline (1–2 per stats window); a sustained burst (≥3/window for multiple consecutive windows) is real corruption.
@@ -254,6 +258,7 @@ Three watchdogs ride alongside (and if ffmpeg dies on its own, the stream ends s
 - **Corrupt-loop** (ffmpeg-stderr-side, default armed): same `dts` reported 3× → reconnect + flush.
 - **Stall** (#4, default armed): no ingest progress for `RESV_STALL_S` → cut the silent connection and reconnect WITHOUT flushing.
 - **TS corruption** (#5, default log-only): sustained CC/sync errors while bytes flow → reconnect + flush, when `RESV_TS_RECONNECT=1`.
+- **Decoded picture corruption** (default off): with `RESV_DECODE_MONITOR=1`, a second ffmpeg decodes the released video and logs damaged pictures; with `RESV_CORRUPT_FAILOVER=1`, the process exits on them so Dispatcharr switches to the channel's next stream.
 
 When an outage outlasts the cushion, the process exits (`RESV_DRY_EXIT_S`, once per URL per 31 minutes) so Dispatcharr retries or fails over at once. A process still waiting for its first byte stays.
 

@@ -260,7 +260,17 @@ FFMPEG_CMD = [
 # would-fire line when decoded pictures keep coming out damaged while the TS
 # layer is clean (no CC/sync errors, full rate), which none of the TS-side
 # detectors can see. Off by default: it costs one video decode per channel.
-DECODE_MONITOR = os.getenv("RESV_DECODE_MONITOR", "0") == "1"
+# RESV_CORRUPT_FAILOVER=1 turns the decode monitor's would-fire into an exit, so
+# Dispatcharr can move the channel to its next stream. Dispatcharr picks the
+# stream, not us: an exit counts as one failed attempt on the URL, and it only
+# switches after max_retries (3 by default) of them. So for CORRUPT_HOLD_S after
+# the exit, a process started on the same URL exits at once without fetching,
+# and Dispatcharr's retries use themselves up in a second or two. A channel with
+# no other stream ends there. One failover per URL per CORRUPT_EVERY_S.
+CORRUPT_FAILOVER = os.getenv("RESV_CORRUPT_FAILOVER", "0") == "1"
+CORRUPT_HOLD_S = 30.0
+CORRUPT_EVERY_S = 1860.0
+DECODE_MONITOR = os.getenv("RESV_DECODE_MONITOR", "0") == "1" or CORRUPT_FAILOVER
 # Warning-level lines: the H.264 slice decoder's per-MB error, and the per-frame
 # corrupt flag (H.264, MPEG-2). error_resilience's "concealing N DC ..." is
 # info-level, so it never reaches this analyzer.
@@ -390,13 +400,30 @@ def claim_dry_exit(url, now):
     granted, else the seconds since the last exit. A marker that cannot be
     written cannot keep the limit, so it refuses (float inf). The name is a hash:
     provider URLs carry credentials."""
-    path = os.path.join(LOG_DIR, f"dryexit-{hashlib.sha256(url.encode()).hexdigest()[:16]}")
+    return claim_marker("dryexit", url, now, DRY_EXIT_EVERY_S)
+
+
+def marker_path(kind, url):
+    return os.path.join(LOG_DIR, f"{kind}-{hashlib.sha256(url.encode()).hexdigest()[:16]}")
+
+
+def marker_age(kind, url, now):
+    """Seconds since the marker of this kind for this URL was set, or None."""
     try:
-        age = now - os.path.getmtime(path)
+        age = now - os.path.getmtime(marker_path(kind, url))
     except OSError:
-        age = None
-    if age is not None and 0 <= age < DRY_EXIT_EVERY_S:
+        return None
+    return age if age >= 0 else None
+
+
+def claim_marker(kind, url, now, every_s):
+    """At most one claim per URL per every_s, across processes: None when
+    granted (the marker is set to now), else the seconds since the last claim,
+    or float inf when the marker cannot be written."""
+    age = marker_age(kind, url, now)
+    if age is not None and age < every_s:
         return age
+    path = marker_path(kind, url)
     try:
         with open(path, "w"):
             pass
@@ -404,6 +431,15 @@ def claim_dry_exit(url, now):
     except OSError:
         return float("inf")
     return None
+
+
+def corrupt_hold(url, now):
+    """RESV_CORRUPT_FAILOVER: seconds since a process on this URL exited on
+    decoded corruption, if that is under CORRUPT_HOLD_S, else None."""
+    if not CORRUPT_FAILOVER:
+        return None
+    age = marker_age("corrupt", url, now)
+    return age if age is not None and age < CORRUPT_HOLD_S else None
 
 
 def timeline_path():
@@ -1878,10 +1914,11 @@ class DecodeMonitor:
     counted. An analyzer that exits on its own is logged and the copy stops
     for the rest of the tune."""
 
-    def __init__(self, now=None, context=None):
+    def __init__(self, now=None, context=None, on_fire=None):
         now = time.monotonic() if now is None else now
         self.quiet_until = now + DECODE_GRACE_S
         self.context = context                                        # () -> "reconnects=N ccerr=N ...", for the would-fire line
+        self.on_fire = on_fire                                        # (detail) -> True if it acted (RESV_CORRUPT_FAILOVER)
         self.last_error = None
         self.burst_start = None
         self.bursts = deque()
@@ -1950,7 +1987,7 @@ class DecodeMonitor:
         threading.Thread(target=self._writer, daemon=True).start()
         self.reader = threading.Thread(target=self._reader, daemon=True)
         self.reader.start()
-        log("decode monitor on (log-only)", stderr=False)
+        log(f"decode monitor on ({'failover armed' if self.on_fire else 'log-only'})", stderr=False)
         return True
 
     def feed(self, data):
@@ -2018,6 +2055,8 @@ class DecodeMonitor:
         detail = self.observe(line, time.monotonic())
         if detail:
             ctx = f"; {self.context()}" if self.context else ""
+            if self.on_fire and self.on_fire(f"{detail}{ctx}"):
+                return
             log(f"would-fire: decoded picture corruption ({detail}{ctx}); "
                 f"RESV_DECODE_MONITOR is log-only", stderr=False)
 
@@ -2061,6 +2100,7 @@ class Stream:
         self.upstream = Upstream(url, ua, self.reservoir, self.parser, self.stop)
         self.detector = CorruptionDetector()
         self.decode = None                                            # DecodeMonitor when RESV_DECODE_MONITOR=1
+        self.failover = False                                         # ended on decoded corruption (RESV_CORRUPT_FAILOVER)
         self.start_s = 0.0                                            # content position of the first release
 
     def shutdown(self):
@@ -2079,6 +2119,27 @@ class Stream:
             return None
         silent = time.monotonic() - self.upstream.last_arrival
         return silent if silent >= max(DRY_EXIT_S, 2 * self.parser.chunk_s()) else None
+
+    def corrupt_failover(self, detail):
+        """RESV_CORRUPT_FAILOVER, from the decode monitor's would-fire: end the
+        process so Dispatcharr counts a failed attempt, and set the marker that
+        makes the next processes on this URL exit at once (corrupt_hold), until
+        Dispatcharr runs out of retries and switches. Returns False, and the
+        would-fire line is logged as before, when this URL already failed over
+        within CORRUPT_EVERY_S or the marker cannot be written: without the
+        marker the exit is only a reconnect to the same source."""
+        if self.failover:
+            return True                                               # already on the way out
+        refused = claim_marker("corrupt", self.upstream.url, time.time(), CORRUPT_EVERY_S)
+        if refused is not None:
+            since = "marker not writable" if refused == float("inf") else f"last one {refused:.0f}s ago"
+            log(f"decoded picture corruption: not failing over, at most one per stream URL every "
+                f"{CORRUPT_EVERY_S / 60:.0f} min ({since})", stderr=False)
+            return False
+        log(f"decoded picture corruption ({detail}) - exiting so Dispatcharr can switch to the next stream")
+        self.failover = True
+        self.shutdown()
+        return True
 
     def watch_ffmpeg(self, ff):
         """Relay ffmpeg's stderr until it closes, i.e. until ffmpeg is gone. If
@@ -2121,6 +2182,11 @@ class Stream:
         return b"".join(p.tables[pid] for pid in (0, p.pmt_pid) if pid in p.tables)
 
     def run(self):
+        held = corrupt_hold(self.upstream.url, time.time())
+        if held is not None:
+            log(f"stream URL failed over on decoded corruption {held:.0f}s ago; "
+                f"exiting at once so Dispatcharr moves to the next stream")
+            return
         threading.Thread(target=self.upstream.run, daemon=True).start()
 
         t0 = time.monotonic()
@@ -2151,7 +2217,8 @@ class Stream:
             # Reconnect seams and flushes break the decode too: the would-fire
             # line carries the counts that tell them from provider damage.
             monitor = DecodeMonitor(context=lambda: f"reconnects={self.upstream.reconnects} "
-                                    f"ccerr={self.parser.cc_errors} sync={self.parser.sync_losses}")
+                                    f"ccerr={self.parser.cc_errors} sync={self.parser.sync_losses}",
+                                    on_fire=self.corrupt_failover if CORRUPT_FAILOVER else None)
             if monitor.start():
                 self.decode = monitor
 
