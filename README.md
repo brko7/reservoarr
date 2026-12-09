@@ -14,7 +14,7 @@ upstream HTTP  ──►  RAM reservoir  ──►  paced release  ──►  ff
  auto-reconnect) cushion)             PCR clock)
 ```
 
-Plex Live TV's tuner gives up after ~15s of input starvation. IPTV CDNs commonly deliver TS in short bursts with prime-time gaps that exceed this, plus corrupt packets with garbage DTS, mid-stream EOFs, and per-connection corrupt-loops. `reservoarr.py` sits between the CDN and Plex, eagerly drains the upstream into a RAM reservoir, and releases bytes to ffmpeg at the stream's measured PCR content rate — so playback runs ~30s behind live and gaps shorter than the cushion are invisible to Plex.
+Plex Live TV's tuner gives up after ~15s of input starvation. IPTV CDNs commonly deliver TS in short bursts with prime-time gaps that exceed this, plus corrupt packets with garbage DTS, mid-stream EOFs, and per-connection corrupt-loops. `reservoarr.py` sits between the CDN and Plex, eagerly drains the upstream into a RAM reservoir, and releases it to ffmpeg in realtime, paced on the stream's own PCR clock — so playback runs ~30s behind live and gaps shorter than the cushion are invisible to Plex.
 
 Single-file, **stdlib-only at runtime** (Python ≥3.11). Spawns ffmpeg as a subprocess. Logs telemetry to a configurable log dir.
 
@@ -269,8 +269,8 @@ Deeper reading:
 ```bash
 just venv       # one-time: create .venv with pytest + ruff + pytest-xdist
 just fixture    # generate the fixtures/*.ts the tests use (~20s)
-just test       # unit tests (~1s)
-just e2e        # synthetic end-to-end (~90s wall-clock with xdist -n auto)
+just test       # unit tests (under a minute)
+just e2e        # synthetic end-to-end (~10 min with xdist -n auto; tests run 25-125s each)
 just all        # lint + unit + e2e
 ```
 
