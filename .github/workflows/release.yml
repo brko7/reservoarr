@@ -14,6 +14,12 @@ permissions:
   contents: write
   actions: write    # gh workflow run registry-pr.yml (final step)
 
+concurrency:
+  # One build per tag at a time: two would both find no release yet, and
+  # the second upload would fail on the first one's files.
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -115,9 +121,16 @@ jobs:
           ZIP: ${{ steps.zip.outputs.out }}
         run: |
           set -euo pipefail
-          if ! assets=$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null); then
-            echo "no release for $TAG yet"
-            exit 0
+          # Only a 404 means no release yet: on any other error the files
+          # can't be checked, so stop rather than upload a body that may
+          # not match them.
+          if ! assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name' 2>api-error.txt); then
+            if grep -q "HTTP 404" api-error.txt; then
+              echo "no release for $TAG yet"
+              exit 0
+            fi
+            cat api-error.txt >&2
+            exit 1
           fi
           mkdir published
           for f in "$ZIP" reservoarr.py; do
@@ -146,12 +159,11 @@ jobs:
             reservoarr.py
 
       - name: Dispatch registry-pr.yml (open the Dispatcharr/Plugins bump PR)
-        # Why an explicit dispatch and not registry-pr.yml's workflow_run trigger:
+        # Why an explicit dispatch and not a workflow_run trigger there:
         # auto-tag.yml dispatches this build with `--ref "$TAG"`, so this run is
-        # associated with a TAG, not a branch. GitHub's workflow_run event does
-        # not fire for tag-associated triggering runs, so registry-pr.yml's
-        # workflow_run trigger never sees this release (see issue #43). Dispatch
-        # it here instead, as the LAST step — registry-pr.yml validates that the
+        # associated with a TAG, not a branch, and GitHub's workflow_run event
+        # does not fire for tag-associated triggering runs (see issue #43).
+        # Dispatch it here instead, as the LAST step — registry-pr.yml validates that the
         # release asset URL is reachable, so it must run only after the release
         # and its assets exist. This mirrors auto-tag.yml → release.yml, and
         # `gh workflow run` (the workflow_dispatch API) DOES trigger downstream

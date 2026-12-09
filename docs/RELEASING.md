@@ -24,7 +24,10 @@ install:** there is usually no later point at which to stop it.
      doesn't fire tag-triggered workflows). It runs on every push to main and
      fails, rather than skipping, when a subject starts with a version but not
      with `vX.Y.Z ` (a space after it), and when `pyproject.toml` carries a
-     version no tag has and no release commit claims it. Re-running it for a
+     version no tag has and no release commit claims it. A squash body that
+     carries `[skip ci]` or `[skip actions]` from one of the PR's commits
+     keeps it from running at all: the release is then untagged, and later
+     pushes only note it. Re-running it for a
      release commit whose tag exists but whose release doesn't dispatches
      `release.yml` again.
    - **`release.yml`** re-checks version sync, builds the reproducible zip via
@@ -33,7 +36,7 @@ install:** there is usually no later point at which to stop it.
      zip and the standalone `reservoarr.py`. It never replaces a file already
      on the release: a re-run fails if its rebuild differs from it. Its last
      step dispatches `registry-pr.yml`.
-   - **`registry-pr.yml`** opens (or refreshes) the Dispatcharr/Plugins PR that
+   - **`registry-pr.yml`** opens the Dispatcharr/Plugins PR (none if ours is open already) that
      bumps `plugins/reservoarr/plugin.json`'s `version`, through the GitHub API
      with the `REGISTRY_PR_TOKEN` secret (a classic PAT scoped to `public_repo`;
      the workflow's header explains why). A first step fast-forwards the

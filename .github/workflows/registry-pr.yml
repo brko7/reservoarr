@@ -1,8 +1,8 @@
 name: registry-pr
 
-# Phase 2 of the release automation: after a release publishes, open (or
-# refresh) the Dispatcharr/Plugins registry PR that bumps
-# plugins/reservoarr/plugin.json to the new version. The maintainer merge
+# Phase 2 of the release automation: after a release publishes, open the
+# Dispatcharr/Plugins registry PR that bumps plugins/reservoarr/plugin.json
+# to the new version (nothing, if ours for that tag is open already). The maintainer merge
 # upstream stays manual — we can't (and shouldn't) merge a repo we don't own.
 #
 # Why this is a SEPARATE workflow, not a job in release.yml:
@@ -94,7 +94,7 @@ jobs:
           # overwrite it.
           git push "git@github.com:$FORK.git" "FETCH_HEAD:refs/heads/main"
 
-      - name: Open or refresh the Dispatcharr/Plugins registry PR
+      - name: Open the Dispatcharr/Plugins registry PR
         env:
           RAW_TAG: ${{ github.event.inputs.tag }}
           GH_TOKEN: ${{ secrets.REGISTRY_PR_TOKEN }}
@@ -159,7 +159,7 @@ jobs:
           # --head takes the bare branch name: with `brko7:` in front it
           # matches nothing, and a re-run would reset the open PR's branch and
           # then fail on `gh pr create`. The owner is checked in jq instead.
-          if [ -n "$(gh pr list --repo "$UPSTREAM" --head "$BRANCH" --state open --json number,headRepositoryOwner --jq '.[] | select(.headRepositoryOwner.login == "brko7") | .number')" ]; then
+          if [ -n "$(gh pr list --repo "$UPSTREAM" --head "$BRANCH" --state open --json number,headRepositoryOwner --jq ".[] | select(.headRepositoryOwner.login == \"${FORK%%/*}\") | .number")" ]; then
             echo "::notice::an open registry PR for $BRANCH already exists; leaving it"
             exit 0
           fi

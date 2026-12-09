@@ -49,7 +49,7 @@ cp plugin/logo.png "$STAGE/logo.png"
 cp reservoarr.py "$STAGE/reservoarr.py"
 cp LICENSE "$STAGE/LICENSE"
 cp README.md "$STAGE/README.md"
-chmod 0644 "$STAGE"/*
+find "$STAGE" -type f -exec chmod 0644 {} +
 chmod 0755 "$STAGE/reservoarr.py"
 
 export SOURCE_DATE_EPOCH TZ=UTC

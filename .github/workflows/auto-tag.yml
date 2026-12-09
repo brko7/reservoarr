@@ -2,7 +2,8 @@ name: auto-tag
 
 # Cuts the annotated tag when a squash-merge with a `vX.Y.Z …` subject lands
 # on main, then dispatches release.yml (the existing reproducible-zip build).
-# Skips quietly on non-release commits. Fails loud on drift between the
+# Exits quietly on other commits, unless pyproject.toml carries a version
+# no tag has (below). Fails loud on drift between the
 # commit subject and pyproject.toml — that's the v6.2.0/v6.2.1 incident
 # class (see docs/INVARIANTS.md #11) — and on a pyproject.toml version that
 # no tag carries, so a release can't stay untagged without a red run.
@@ -56,7 +57,7 @@ jobs:
           PP_VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           echo "pyproject version: $PP_VERSION"
 
-          # Latest existing tag (for monotonicity + drift warnings). Empty
+          # Latest existing tag (for monotonicity + drift checks). Empty
           # string if no tags yet — handled by the comparisons below.
           LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -1 || true)
           echo "latest tag: ${LATEST_TAG:-<none>}"
@@ -73,14 +74,16 @@ jobs:
           else
             echo "::notice::commit subject does not start with vX.Y.Z; not a release commit"
             # pyproject.toml carries a version no tag has. If the commit that
-            # last changed pyproject.toml claims that version, its own run
-            # tags it (it may still be running: runs don't wait for each
-            # other) or failed loudly. Otherwise a bump was merged without a
-            # release subject: fail until someone tags it or reverts it.
+            # set that version claims it, its own run tags it (it may still be
+            # running: runs don't wait for each other) or failed loudly.
+            # Otherwise a bump was merged without a release subject: fail
+            # until someone tags it or reverts it. The commit that set it, not
+            # the last one to touch the file: Dependabot bumps the ruff pin
+            # there every week.
             if [ -n "$LATEST_TAG" ] && ! git rev-parse -q --verify "refs/tags/v$PP_VERSION" >/dev/null; then
-              BUMP_SUBJECT="$(git log -1 --format=%s -- pyproject.toml)"
+              BUMP_SUBJECT="$(git log -1 --format=%s -G '^version[[:space:]]*=' -- pyproject.toml)"
               case "$BUMP_SUBJECT" in
-                "v$PP_VERSION "*) echo "::notice::v$PP_VERSION is not tagged yet; the run for \"$BUMP_SUBJECT\" tags it" ;;
+                "v$PP_VERSION "*|"v$PP_VERSION") echo "::notice::v$PP_VERSION is not tagged yet; the run for \"$BUMP_SUBJECT\" tags it" ;;
                 *) echo "::error::pyproject.toml is at $PP_VERSION, which has no tag (latest is $LATEST_TAG), and the commit that set it (\"$BUMP_SUBJECT\") is not a v$PP_VERSION release commit. No tag created: tag it by hand (docs/RELEASING.md, Manual fallback) or revert the bump."
                    exit 1 ;;
               esac
