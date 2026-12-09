@@ -170,7 +170,7 @@ FFMPEG_STATS = os.getenv("RESV_FFMPEG_STATS", "0") == "1"
 # lines from the warnings the rest of this file is about. The leading + keeps
 # ffmpeg's folding of repeated messages; without it a corruption storm logs each one.
 STREAM_INFO = os.getenv("RESV_STREAM_INFO", "0") == "1"
-LEVEL_TAG_RE = re.compile(r"((?:\[[^]]* @ [^]]*\] )*)\[(info|warning|error|fatal|panic)\](?: |$)")
+LEVEL_TAG_RE = re.compile(r"((?:\[[^]]* @ [0-9a-fx]+\] )*)\[(info|warning|error|fatal|panic)\](?: |$)")
 # A track ffmpeg's probe knows nothing about yet reads `Video: h264, none` or
 # `Audio: aac, 0 channels`, and Dispatcharr would save that over good values.
 PROBED_TRACK_RE = re.compile(r"Stream #.*: (?:Video: [^,]+, (?!none\b).*\b\d{3,5}x\d{3,5}\b"

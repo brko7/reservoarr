@@ -10,6 +10,7 @@ import importlib.util
 import io
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -172,6 +173,16 @@ def test_the_corrupt_detector_sees_info_lines_too(watch):
     another of its threads could land in between, behind the [info] tag."""
     _, _, corrupt = watch("[info]   Stream #0:0Packet corrupt (stream = 0, dts = 5).\n")
     assert corrupt == [5]
+
+
+def test_a_crafted_line_does_not_hold_up_the_watcher(watch):
+    """CodeQL on the first version of LEVEL_TAG_RE: the time doubled with every
+    repetition, 2.6s at 24."""
+    line = "[ @ @ ] " * 24 + "x"
+    t0 = time.monotonic()
+    err, _, _ = watch(line + "\n")
+    assert time.monotonic() - t0 < 1
+    assert err == [f"[delaybuf] ffmpeg: {line}"]
 
 
 def test_progress_lines_with_ffmpeg_stats_too(watch):
