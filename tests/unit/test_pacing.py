@@ -296,28 +296,271 @@ def test_two_dry_spells_add_up(resv, monkeypatch):
     assert pacer.behind() < 0.01
 
 
-def test_falling_behind_again_while_paying_back_drops_the_debt(resv, monkeypatch):
-    """A feed that arrives in 10s bursts, after a stall it never caught up on:
-    each burst lifts the cushion over 3s, the payback drains it, and the
-    reservoir runs dry before the next one. Booked as a new spell, that went
-    on for every burst, and the 120s expiry never came."""
-    rate = 1_000_000
-    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
-    content.lead = 2.0
-    clock.now += 5.0                                                  # owed, nothing to pay from
-    content.run(pacer, 0.1)
-    for _ in range(5):                                                # 10s bursts, nothing between them
-        burst_start = clock.now
-        content.lead = 10.0
+def starve(clock, pacer, seconds):
+    """The reservoir sits empty: the pump waits in take(), no slice goes out."""
+    clock.now += seconds
+    pacer.reservoir.waited += seconds
+
+
+def bursts(clock, content, pacer, count, starved=True):
+    """A feed that arrives in 10s bursts with nothing between them: each adds
+    10s to a cushion near 0, so what goes out faster than realtime leaves the
+    reservoir empty before the next. Unstarved, the time to the next burst
+    goes on a write that blocks instead."""
+    for _ in range(count):
+        start = clock.now
+        content.lead += 10.0
         while content.lead > 0.05:
             before = content.released
             content.run(pacer, 0.1)
             content.lead -= content.released - before
-        clock.now = max(clock.now, burst_start + 10.0)                # dry until the next burst
+        wait = start + 10.0 - clock.now
+        if wait > 0:
+            if starved:
+                starve(clock, pacer, wait)
+            else:
+                clock.now += wait
+
+
+def test_a_payback_that_runs_the_reservoir_dry_holds_the_debt(resv, monkeypatch):
+    """10s bursts after a stall the feed never caught up on: each burst lifts
+    the cushion over 3s, the payback drains it, and the reservoir runs dry
+    before the next. Booked as a new spell, that went on at every burst; 6.10.0
+    to 6.12.1 dropped the debt there instead, for the rest of the tune. Now it
+    is held, and paid back only out of what the cushion can spare: nothing
+    here, so the reservoir stops running dry, until the debt expires."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 2.0
+    starve(clock, pacer, 5.0)                                         # owed, nothing to pay from
+    content.run(pacer, 0.1)
+    content.lead = 0.0
+    bursts(clock, content, pacer, 2)
+    log = log_text(resv)
+    assert log.count("payback: release") == 2
+    assert "behind again while paying back, reservoir dry" in log
+    assert pacer.held and pacer.owed > 5.0
+    owed, paid = pacer.owed, pacer.paid_total
+    bursts(clock, content, pacer, 50)
+    assert pacer.paid_total == paid                                   # nothing to spare: nothing paid back,
+    assert log_text(resv).count("payback: release") == 2              # so the reservoir runs dry no more
+    assert pacer.owed == owed
+    assert "dropped" not in log_text(resv)
+    bursts(clock, content, pacer, 10)                                 # 600s after the last spell
+    assert pacer.owed == 0.0 and not pacer.held
+    assert log_text(resv).count("still owed 600s after the release fell behind; the cushion never had") == 1
+    # The next spell is paid back from its burst at once again.
+    content.lead = 10.0
+    starve(clock, pacer, 5.0)
+    assert timed(clock, lambda: content.run(pacer, 15.0)) == pytest.approx(10.0, abs=0.05)
+    assert pacer.owed == 0.0
+
+
+def test_falling_behind_with_data_waiting_while_paying_back_drops_the_debt(resv, monkeypatch):
+    """The same bursts, but the release never waits on an empty reservoir: the
+    time goes on writes that block, a downstream that takes no more than
+    realtime. Paying back into it is pointless, and held, the debt was booked
+    again every few seconds: it is dropped, as before 6.12.2."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 2.0
+    starve(clock, pacer, 5.0)
+    content.run(pacer, 0.1)
+    content.lead = 0.0
+    bursts(clock, content, pacer, 20, starved=False)
     log = log_text(resv)
     assert log.count("payback: release") == 1
-    assert log.count("payback: dropped") == 1
+    assert log.count("while paying back, with data waiting (a write blocked)") == 1
+    assert pacer.owed == 0.0 and not pacer.held
+
+
+def test_a_held_debt_is_paid_back_once_the_cushion_can_spare_it(resv, monkeypatch):
+    """Discussion #46 (sm0keb0x, 6.11.0): 2.0s owed and 1.97s of it paid back
+    out of the cushion, then the next gap ran the reservoir dry for 2.2s. All
+    2.2s were dropped, and the player stayed that far behind for the 12
+    minutes left with the cushion at 4-12s. Now the debt is held, and paid
+    back out of what the cushion has spared for SPARE_WINDOW_S."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    start, released = clock.now, content.released
+    content.lead = 6.0
+    starve(clock, pacer, 3.0)
+    content.run(pacer, 5.4)                                           # 1.8s of the 3s paid back
+    assert pacer.owed == pytest.approx(1.2, abs=0.05)
+    content.lead = 0.1                                                # the last of the cushion
+    content.run(pacer, 0.1)
+    starve(clock, pacer, 2.5)
+    content.lead = 6.0                                                # a burst
+    content.run(pacer, 0.1)
+    assert pacer.held
+    assert "behind again while paying back, reservoir dry" in log_text(resv)
+    owed = pacer.owed
+    assert owed == pytest.approx(1.2 + 2.5, abs=0.05)
+    wait = resv.SPARE_WINDOW_S - 5.0
+    assert timed(clock, lambda: content.run(pacer, wait)) == pytest.approx(wait, abs=0.05)
+    assert pacer.owed == owed                                         # the dry spell is in the window
+    content.run(pacer, 30.0)
+    assert pacer.owed == 0.0 and not pacer.held
+    assert clock.now - start == pytest.approx(content.released - released, abs=0.05)
+    assert "dropped" not in log_text(resv)
+
+
+def test_a_spell_that_ends_in_a_burst_is_not_a_fall_behind_while_paying_back(resv, monkeypatch):
+    """Nothing paid back from a cushion under the gate, then a second spell
+    whose burst lifts the cushion over it. The slice that ended the spell was
+    counted as paying back before the fall behind was booked, so both spells
+    were dropped as a fall behind while paying back (6.10.0 to 6.12.1)."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 2.0
+    starve(clock, pacer, 3.0)
+    content.run(pacer, 1.0)
+    assert pacer.owed == pytest.approx(3.0, abs=0.05) and pacer.paid == 0.0
+    starve(clock, pacer, 4.0)
+    content.lead = 10.0
+    content.run(pacer, 0.012)
+    assert pacer.owed == pytest.approx(7.0, abs=0.05)
+    assert not pacer.held and "dropped" not in log_text(resv)
+
+
+def test_a_dry_spell_after_a_payback_is_paid_back_at_once(resv, monkeypatch):
+    """Only a fall behind while paying back holds the debt. A spell soon after
+    a debt was paid off is paid back from its burst at once, as since 6.10.0:
+    two outages a minute apart both come back to the player, though on a feed
+    with gaps that come as regularly it means a dry spell at each gap."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 6.0
+    starve(clock, pacer, 2.5)
+    content.run(pacer, 10.0)
     assert pacer.owed == 0.0
+    content.lead = 0.1
+    content.run(pacer, 0.1)
+    starve(clock, pacer, 2.5)
+    content.lead = 6.0
+    assert timed(clock, lambda: content.run(pacer, 7.5)) == pytest.approx(5.0, abs=0.05)
+    assert pacer.owed == 0.0 and not pacer.held
+
+
+def hold(clock, content, pacer):
+    """sm0keb0x's sequence: a spell, part of it paid back, then the next gap
+    runs the reservoir dry while paying back: the debt is held."""
+    content.lead = 6.0
+    starve(clock, pacer, 3.0)
+    content.run(pacer, 5.4)
+    content.lead = 0.1
+    content.run(pacer, 0.1)
+    starve(clock, pacer, 2.5)
+    content.lead = 6.0
+    content.run(pacer, 0.1)
+    assert pacer.held
+
+
+def test_a_held_debt_is_not_paid_back_from_a_byte_estimate(resv, monkeypatch):
+    """Without a PCR cushion there is no telling how low it went: the payback
+    stops, and starts again only once the PCR has been back a whole window."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    hold(clock, content, pacer)
+    held = pacer.owed
+    while pacer.owed > held - 0.5:                                    # paying back out of spare
+        content.run(pacer, 0.1)
+    level = content.level
+    content.level = lambda: level()._replace(cush_pcr=None)          # cush= is now a byte estimate
+    owed = pacer.owed
+    assert timed(clock, lambda: content.run(pacer, 200.0)) == pytest.approx(200.0, abs=0.05)
+    assert pacer.owed == owed
+    content.level = level
+    content.run(pacer, resv.SPARE_WINDOW_S - 5.0)
+    assert pacer.owed == owed
+    content.run(pacer, 30.0)
+    assert pacer.owed == 0.0
+
+
+def test_waits_that_keep_up_with_the_content_are_not_a_dry_reservoir(resv, monkeypatch):
+    """A feed at realtime with no cushion: the release waits for every slice,
+    and those waits are what the content takes to arrive. A fall behind while
+    paying back that is a blocked write still drops the debt."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 6.0
+    starve(clock, pacer, 3.0)
+    content.run(pacer, 1.5)                                           # paying back
+    clock.now += 1.5                                                  # a write blocks: under the line
+    content.run(pacer, 0.012)
+    content.lead = 0.0
+    slice_s = resv.PACE_SLICE / rate
+    for _ in range(5000):                                             # 60s, each slice waited for
+        content.released += slice_s
+        starve(clock, pacer, slice_s)
+        pacer.pace(resv.PACE_SLICE, content.level())
+    assert -2.0 < pacer.debt < -1.0
+    clock.now += 0.7                                                  # a write blocks again
+    content.run(pacer, 0.012)
+    assert "while paying back, with data waiting (a write blocked)" in log_text(resv)
+    assert pacer.owed == 0.0 and not pacer.held
+
+
+def test_a_dry_spell_caught_up_on_does_not_make_a_later_blocked_write_dry(resv, monkeypatch):
+    """A fall behind counts its waits from the last time the release was on
+    its pace, not from the last time it was booked."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    content.lead = 6.0
+    starve(clock, pacer, 3.0)
+    content.run(pacer, 1.5)                                           # paying back
+    starve(clock, pacer, 1.5)                                         # under the line: caught up at once
+    content.run(pacer, 3.0)
+    assert pacer.debt >= 0.0
+    clock.now += 2.5                                                  # a write blocks
+    content.run(pacer, 0.012)
+    assert "while paying back, with data waiting (a write blocked)" in log_text(resv)
+    assert pacer.owed == 0.0 and not pacer.held
+
+
+def test_the_spare_counts_a_slice_after_a_wait_as_no_cushion(resv):
+    """A flush empties the reservoir at once: no low slice comes before the
+    wait. Nothing is spare until a whole window has passed, and without the
+    PCR the window starts over."""
+    pacer = resv.Pacer(resv.TsParser(), resv.Reservoir(threading.Event()))
+    t = 1000.0
+    for i in range(130):
+        pacer.track_spare(t + i, 6.0, False)
+        assert pacer.spare(t + i) == (0.0 if i < resv.SPARE_WINDOW_S - 1 else pytest.approx(6.0))
+    pacer.track_spare(t + 130, 6.0, True)
+    for i in range(131, 249):
+        pacer.track_spare(t + i, 6.0, False)
+        assert pacer.spare(t + i) == 0.0
+    for i in range(252, 260):
+        pacer.track_spare(t + i, 6.0, False)
+    assert pacer.spare(t + 259) == pytest.approx(6.0)
+    pacer.track_spare(t + 260, None, False)
+    pacer.track_spare(t + 261, 6.0, False)
+    assert pacer.spare(t + 261) == 0.0
+
+
+def test_a_held_debt_keeps_two_reads_of_cushion_on_a_slow_channel(resv, monkeypatch):
+    """At 1 Mbps a read is 0.77s: the cushion dips that far between two reads
+    however healthy the channel."""
+    rate = 1_000_000
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    assert 2 * pacer.parser.chunk_s() > resv.SPARE_MARGIN_S + 0.3    # no byte rate yet: RATE_FLOOR
+    hold(clock, content, pacer)
+    owed = pacer.owed
+    content.lead = resv.SPARE_MARGIN_S + 0.3                          # the lowest it goes, for a window
+    content.run(pacer, resv.SPARE_WINDOW_S + 5.0)
+    content.lead = 5.0
+    content.run(pacer, 10.0)
+    assert pacer.owed == owed
+
+
+def test_the_spare_window_keeps_one_low_a_second(resv, monkeypatch):
+    rate = 4_000_000                                                  # 32 Mbps: ~330 slices a second
+    clock, content, pacer = content_pacer(resv, monkeypatch, rate, rate)
+    for i in range(300):
+        content.lead = 5.0 + i % 7
+        content.run(pacer, 1.0)
+    assert len(pacer.lows) <= resv.SPARE_WINDOW_S + 2
 
 
 def test_no_floor_under_one_while_the_player_is_owed(tmp_path, monkeypatch):

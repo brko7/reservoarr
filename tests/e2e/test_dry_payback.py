@@ -101,3 +101,23 @@ def test_two_dry_spells_are_both_paid_back(tmp_path, synth_ts):
     assert run.log_text().count("payback: release") >= 2, show(run)
     assert "payback: dropped" not in run.log_text(), show(run)
     assert run.stats_lines()[-1]["owed"] < 0.5, show(run)
+
+
+@pytest.mark.e2e
+def test_a_fall_behind_while_paying_back_is_held_not_dropped(tmp_path, synth_ts):
+    """Discussion #46 (sm0keb0x): the next gap ran the reservoir dry while a
+    spell was being paid back. 6.10.0 to 6.12.1 dropped the debt there, and the
+    player stayed that far behind for the rest of the tune. Now it is held:
+    paid back only once the cushion has kept enough for SPARE_WINDOW_S, which
+    this run does not reach, so it ends still owed and the lead still down.
+    The second stall starts as the payback of the first one does, wall ~21s,
+    and runs the reservoir dry at ~27-31s."""
+    run = run_pipeline(tmp_path, synth_ts, rate_bps=300_010, duration_s=70, front_s=10.0,
+                       stalls=[STALL, (31.0, 10.0)], extra_env=STAY)
+    log = run.log_text()
+    assert "behind again while paying back, reservoir dry" in log, show(run)
+    assert "payback: dropped" not in log, show(run)
+    owed = run.stats_lines()[-1]["owed"]
+    assert owed >= 2.5, show(run)
+    lead = player_lead(run)
+    assert lead_over(lead, 3, 9) - lead_over(lead, 50, 68) == pytest.approx(owed, abs=0.7), show(run)

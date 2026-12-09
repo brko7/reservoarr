@@ -5,6 +5,7 @@ size; a downstream remux (Jellyfin) then keeps the audio only."""
 from __future__ import annotations
 
 import io
+import threading
 import time
 
 NULL_PACKET = b"\x47\x1f\xff\x10" + b"\xff" * 184
@@ -83,10 +84,10 @@ def test_ffmpeg_reads_pat_pmt_then_the_keyframe(resv, stream, synth_ts):
 def test_the_head_start_counts_from_the_keyframe(resv):
     """After a skip, released_s starts at the keyframe's content position, not
     at 0: the first HEADSTART_S of the release still go out unpaced."""
-    pacer = resv.Pacer(resv.TsParser(), None, start_s=20.0)
+    pacer = resv.Pacer(resv.TsParser(), resv.Reservoir(threading.Event()), start_s=20.0)
     pacer.pace(1000, resv.Level(1e6, 1e6, 10.0, 10.0, released_s=22.0))
     assert pacer.headstart_bytes == 1000                              # head start, not paced
-    pacer = resv.Pacer(resv.TsParser(), None)
+    pacer = resv.Pacer(resv.TsParser(), resv.Reservoir(threading.Event()))
     pacer.pace(1000, resv.Level(1e6, 1e6, 10.0, 10.0, released_s=22.0))
     assert pacer.headstart_bytes == 0                                 # default: unchanged
 
