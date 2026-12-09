@@ -163,6 +163,18 @@ FFMPEG_BIN = os.getenv("RESV_FFMPEG_BIN", "/usr/local/bin/ffmpeg")    # Dispatch
 # default: turning it on hands Dispatcharr the signal it needs to fail a starving
 # feed over to the next stream, at the cost of a progress line every 0.5s.
 FFMPEG_STATS = os.getenv("RESV_FFMPEG_STATS", "0") == "1"
+# RESV_STREAM_INFO=1: Dispatcharr takes a stream's resolution, codecs, fps and audio
+# layout from the description ffmpeg prints at info level, and saves them at the line
+# that starts with `Output #`, so it gets that block without our prefix
+# (pass_stream_info). `level` tags every line with its level, which tells the info
+# lines from the warnings the rest of this file is about. The leading + keeps
+# ffmpeg's folding of repeated messages; without it a corruption storm logs each one.
+STREAM_INFO = os.getenv("RESV_STREAM_INFO", "0") == "1"
+LEVEL_TAG_RE = re.compile(r"((?:\[[^]]* @ [0-9a-fx]+\] )*)\[(info|warning|error|fatal|panic)\](?: |$)")
+# A track ffmpeg's probe knows nothing about yet reads `Video: h264, none` or
+# `Audio: aac, 0 channels`, and Dispatcharr would save that over good values.
+PROBED_TRACK_RE = re.compile(r"Stream #(?:[^:]|:(?! ))*: (?:Video: [^,]+, (?!none\b).*\b\d{3,5}x\d{3,5}\b"
+                             r"|Audio: .*\b[1-9]\d* Hz, (?!0 channels))")
 # Three lowercase letters (ISO 639-2) or nothing: ffmpeg's mpegts muxer writes
 # any other value as no tag at all, and "FRA" is stored as typed.
 AUDIO_LANG = os.getenv("RESV_AUDIO_LANG", "").strip().lower()
@@ -176,8 +188,8 @@ AUDIO_LANG_OK = re.fullmatch(r"[a-z]{3}", AUDIO_LANG) is not None
 # same input back to a 0.05s seam. The reservoir already absorbs the latency
 # this was meant to save.
 FFMPEG_CMD = [
-    FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
-    *(["-stats"] if FFMPEG_STATS else []),
+    FFMPEG_BIN, "-hide_banner", "-loglevel", "+level+info" if STREAM_INFO else "warning",
+    *(["-stats"] if FFMPEG_STATS else ["-nostats"] if STREAM_INFO else []),   # at info the progress line is on by default
     "-analyzeduration", "1000000", "-probesize", "500000",
     "-i", "pipe:0",
     "-map", "0:v", "-map", "0:a:0",
@@ -1440,13 +1452,42 @@ class Upstream:
             self.ingest(d)
 
 
+def pass_stream_info(header, line):
+    """RESV_STREAM_INFO: one info line of ffmpeg's. Collects the input's
+    description in `header` and writes it to stderr, without our prefix, at the
+    `Output #` line that ends it (ffmpeg prints one per process). Without a
+    video size nothing is written, so what Dispatcharr saved from an earlier
+    tune stays. Every other info line is dropped. One write: our other threads
+    log to stderr too."""
+    if line.startswith("Output #"):
+        if any(": Video: " in track for track in header):
+            for out in (*header, line):
+                log(f"ffmpeg: {out}", stderr=False)
+            sys.stderr.write("\n".join((*header, line)) + "\n")
+            sys.stderr.flush()
+        else:
+            log("stream info not passed on: ffmpeg found no video size at the start of this tune")
+    elif line.startswith("Input #") or PROBED_TRACK_RE.match(line):
+        header.append(line)
+
+
 def stderr_watcher(ff, on_corrupt):
     """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand every
     `Packet corrupt` dts to on_corrupt (the corrupt-loop detector)."""
     pat = re.compile(rb"Packet corrupt \(stream = \d+, dts = (\d+)\)")
+    header = []                                                       # pass_stream_info()'s
 
     def relay(raw):
         line = raw.decode("utf-8", "replace").rstrip()
+        # Untagged lines (the second line of a warning, `Last message repeated`,
+        # a crash message from outside ffmpeg's logger) go on as they are.
+        tag = LEVEL_TAG_RE.match(line) if STREAM_INFO else None
+        if tag:
+            line = tag[1] + line[tag.end():]
+            # ffmpeg prints a last progress line even with -nostats
+            if tag[2] == "info" and not (FFMPEG_STATS and line.startswith("frame=")):
+                pass_stream_info(header, line.strip())
+                line = ""                                             # not for the log; the corrupt check below still runs
         if line:
             # The progress line is for Dispatcharr's watchdog, not for the
             # journal: at two lines a second it would rotate delaybuf.log

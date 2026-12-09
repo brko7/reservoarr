@@ -222,6 +222,16 @@ Plex's tuner times out after ~15s of input starvation. The prefill phase exists 
 
 Look for `upstream sent an HLS playlist, not a live TS` in `delaybuf.log` (6.3.9+; older versions just reconnect about once a second). The stream URL Dispatcharr hands reservoarr is an HLS playlist (`.m3u8`), and reservoarr needs a raw MPEG-TS URL. Use the provider's `.ts` / `/live/<user>/<pass>/<id>.ts` form for that stream, or give HLS-only streams a different stream profile (e.g. Dispatcharr's built-in ffmpeg profile). `an HTML page` / `an XML document` instead means the edge answered with an error page: check the URL and credentials.
 
+### "Dispatcharr shows no resolution, codec or fps"
+
+Dispatcharr reads them from what ffmpeg prints at the start, and reservoarr hides that by default, so the channel list has no stats to show. From 6.12.0 on you can turn it on: create a stream profile with command `/usr/bin/env` and parameters
+
+```
+RESV_STREAM_INFO=1 RESV_START_AT_KEYFRAME=1 /data/reservoarr/reservoarr.py {streamUrl} {userAgent}
+```
+
+The stats fill in the next time a channel is played; on a 4K or high-bitrate channel, fps or audio can take a few tunes. What the two settings do and cost: [docs/TUNABLES.md](docs/TUNABLES.md).
+
 ### Telemetry file isn't appearing
 
 Check `RESV_LOG_DIR` (defaults to `/data/scripts/logs/`). The script `os.makedirs`'s it at startup; if it can't (permission denied, read-only mount), the run continues but logs only to stderr (which Dispatcharr's transcode logger captures separately). Confirm the directory exists and is writable by the container's PUID.
