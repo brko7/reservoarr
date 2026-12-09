@@ -21,13 +21,22 @@ install:** there is usually no later point at which to stop it.
      `pyproject.toml` and is strictly greater than the latest tag, creates the
      annotated tag with the CHANGELOG section as body, and dispatches
      `release.yml` (an explicit dispatch — a tag pushed by `GITHUB_TOKEN`
-     doesn't fire tag-triggered workflows).
+     doesn't fire tag-triggered workflows). It runs on every push to main and
+     fails, rather than skipping, when a subject starts with a version but not
+     with `vX.Y.Z ` (a space after it), and when `pyproject.toml` carries a
+     version no tag has and no release commit claims it. A squash body that
+     carries `[skip ci]` or `[skip actions]` from one of the PR's commits
+     keeps it from running at all: the release is then untagged, and later
+     pushes only note it. Re-running it for a
+     release commit whose tag exists but whose release doesn't dispatches
+     `release.yml` again.
    - **`release.yml`** re-checks version sync, builds the reproducible zip via
      `tools/build_zip.sh` (`SOURCE_DATE_EPOCH` pinned to the tag commit's
      timestamp), and publishes the GitHub Release with sha256s for both the
-     zip and the standalone `reservoarr.py`. Its last step dispatches
-     `registry-pr.yml`.
-   - **`registry-pr.yml`** opens (or refreshes) the Dispatcharr/Plugins PR that
+     zip and the standalone `reservoarr.py`. It never replaces a file already
+     on the release: a re-run fails if its rebuild differs from it. Its last
+     step dispatches `registry-pr.yml`.
+   - **`registry-pr.yml`** opens the Dispatcharr/Plugins PR (none if ours is open already) that
      bumps `plugins/reservoarr/plugin.json`'s `version`, through the GitHub API
      with the `REGISTRY_PR_TOKEN` secret (a classic PAT scoped to `public_repo`;
      the workflow's header explains why). A first step fast-forwards the
@@ -42,12 +51,14 @@ install:** there is usually no later point at which to stop it.
 
 ## Reproducibility is load-bearing
 
-Downstream deployments pin the zip by sha256. `tools/build_zip.sh` is the
-single source of truth for the zip recipe; CI's reproducibility check builds
-it twice (with perturbed mtimes) on any PR touching the recipe or zip contents
-and fails on divergence. Don't fork or bypass the recipe, and don't rebuild
-published tags casually — a rebuild that produces a different sha invalidates
-existing pins.
+The release body lists the sha256 of the zip and of `reservoarr.py`, the
+registry PR carries the zip's, and the README's Ansible pattern pins the
+script by its sha256. `tools/build_zip.sh` is the single source of truth for
+the zip recipe; CI's reproducibility check builds it twice (with perturbed
+mtimes and file modes) on any PR touching the recipe or zip contents and fails
+on divergence. Don't fork or bypass the recipe. A rebuild of a published tag
+must produce the same bytes: `release.yml` refuses to replace a published file
+with a different one.
 
 ## What needs a release
 
@@ -61,7 +72,9 @@ Doc-only changes (`docs/`, `CHANGELOG.md`) and dev tooling (`tests/`,
 
 ## Manual fallback
 
-If auto-tag misfires, or you need to rebuild an existing tag:
+If auto-tag misfires, or you need to rebuild an existing tag (a rebuild only
+adds files the release is missing; to replace a published file, delete it
+from the release first, and know that its old sha256 stops matching):
 
 - Actions → **release** → Run workflow → enter `vX.Y.Z` (the tag must already
   exist), or

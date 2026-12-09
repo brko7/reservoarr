@@ -1,8 +1,8 @@
 name: registry-pr
 
-# Phase 2 of the release automation: after a release publishes, open (or
-# refresh) the Dispatcharr/Plugins registry PR that bumps
-# plugins/reservoarr/plugin.json to the new version. The maintainer merge
+# Phase 2 of the release automation: after a release publishes, open the
+# Dispatcharr/Plugins registry PR that bumps plugins/reservoarr/plugin.json
+# to the new version (nothing, if ours for that tag is open already). The maintainer merge
 # upstream stays manual — we can't (and shouldn't) merge a repo we don't own.
 #
 # Why this is a SEPARATE workflow, not a job in release.yml:
@@ -43,15 +43,10 @@ name: registry-pr
 #   disabled on the fork, so the sync runs none of upstream's workflows there.
 
 on:
-  # Primary trigger is the explicit `gh workflow run` dispatch from the final
-  # step of release.yml. The workflow_run trigger below is only a defensive
-  # fallback: auto-tag.yml dispatches release.yml against the TAG ref, and
-  # GitHub's workflow_run event does not fire for tag-associated runs, so it
-  # never sees the normal release path (issue #43). It would fire only for a
-  # branch-triggered release; this job is idempotent, so that is harmless.
-  workflow_run:
-    workflows: [release]
-    types: [completed]
+  # Dispatched by the last step of release.yml (`gh workflow run`), or by hand
+  # with the tag. Not workflow_run: auto-tag.yml dispatches release.yml against
+  # the TAG ref, and GitHub's workflow_run event does not fire for
+  # tag-associated runs (issue #43).
   workflow_dispatch:
     inputs:
       tag:
@@ -63,7 +58,7 @@ permissions:
 
 concurrency:
   # One registry PR per tag; never cancel a ref/PR-create mid-flight.
-  group: registry-pr-${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
+  group: registry-pr-${{ github.event.inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -73,11 +68,6 @@ env:
 
 jobs:
   registry-pr:
-    # For the workflow_run path, only act when the release build actually
-    # succeeded. workflow_dispatch has no conclusion, so let it through.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
       - name: Fast-forward the fork's main to upstream (SSH deploy key)
@@ -104,12 +94,9 @@ jobs:
           # overwrite it.
           git push "git@github.com:$FORK.git" "FETCH_HEAD:refs/heads/main"
 
-      - name: Open or refresh the Dispatcharr/Plugins registry PR
+      - name: Open the Dispatcharr/Plugins registry PR
         env:
-          # The tag comes from the manual input, or from the release run that
-          # triggered us (release.yml is dispatched with --ref vX.Y.Z, so the
-          # triggering run's head_branch is the tag).
-          RAW_TAG: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
+          RAW_TAG: ${{ github.event.inputs.tag }}
           GH_TOKEN: ${{ secrets.REGISTRY_PR_TOKEN }}
         run: |
           set -euo pipefail
@@ -122,8 +109,8 @@ jobs:
           # Validate the tag shape before doing anything with it (refnames can
           # carry surprising characters; the PAT makes this a security boundary).
           if [[ ! "$RAW_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::notice::trigger ref '$RAW_TAG' is not a vX.Y.Z release tag; nothing to do"
-            exit 0
+            echo "::error::'$RAW_TAG' is not a vX.Y.Z release tag"
+            exit 1
           fi
           TAG="$RAW_TAG"
           VERSION="${TAG#v}"
@@ -133,7 +120,7 @@ jobs:
 
           # The registry validation bot downloads the resolved source_url, so
           # the release asset must be reachable before we open the PR. Retry a
-          # little in case the asset upload lags the workflow_run signal.
+          # little in case the asset is not served yet.
           for attempt in 1 2 3 4 5; do
             if curl -sfI "$ASSET_URL" >/dev/null; then break; fi
             echo "release asset not reachable yet (attempt $attempt); retrying in 10s"
@@ -168,8 +155,11 @@ jobs:
             exit 0
           fi
 
-          # Skip if an open PR for this exact head branch already exists.
-          if [ -n "$(gh pr list --repo "$UPSTREAM" --head "brko7:$BRANCH" --state open --json number --jq '.[].number')" ]; then
+          # Skip if an open PR for this exact head branch already exists. gh's
+          # --head takes the bare branch name: with `brko7:` in front it
+          # matches nothing, and a re-run would reset the open PR's branch and
+          # then fail on `gh pr create`. The owner is checked in jq instead.
+          if [ -n "$(gh pr list --repo "$UPSTREAM" --head "$BRANCH" --state open --json number,headRepositoryOwner --jq ".[] | select(.headRepositoryOwner.login == \"${FORK%%/*}\") | .number")" ]; then
             echo "::notice::an open registry PR for $BRANCH already exists; leaving it"
             exit 0
           fi
@@ -205,7 +195,7 @@ jobs:
             -f branch="$BRANCH" >/dev/null
 
           # zip sha256 for the PR body (also re-proves the asset is reachable).
-          ZIP_SHA=$(curl -sL "$ASSET_URL" | sha256sum | awk '{print $1}')
+          ZIP_SHA=$(curl -fsSL "$ASSET_URL" | sha256sum | awk '{print $1}')
 
           gh pr create \
             --repo "$UPSTREAM" \
