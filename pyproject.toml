@@ -38,10 +38,10 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 # Hard per-test cap: a wedged e2e pipeline (hung ffmpeg, harness deadlock)
 # must fail in minutes, not stall CI until the 6h job timeout. The slowest
-# e2e test is ~90s; 180s leaves 2x headroom.
+# e2e test runs a 125s pipeline, ~135s with setup; keep 180s above that.
 timeout = 180
 markers = [
-    "e2e: requires ffmpeg; spawns subprocesses; slower (~45-85s each, run in parallel via xdist)",
+    "e2e: requires ffmpeg; spawns subprocesses; slower (25-125s each, run in parallel via xdist)",
 ]
 
 [tool.ruff]
@@ -52,8 +52,7 @@ target-version = "py311"
 # Conservative ruleset; the script is intentionally low-abstraction.
 select = ["E", "F", "W", "B", "UP", "SIM"]
 ignore = [
-    "E501",  # line length is handled by formatter / not worth gating
-    "B007",  # unused loop variable — common in TS-packet parsing
+    "E501",  # not gated: no formatter runs, and a few long log strings read better whole
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -61,4 +60,4 @@ ignore = [
 # failure (see CHANGELOG.md). Style-only suggestions don't apply: a Yoda
 # condition or a try/except/pass that was written deliberately stays as-is.
 # We still get correctness coverage via py_compile + the full unit/e2e suite.
-"reservoarr.py" = ["E741", "SIM105", "SIM300", "SIM117"]
+"reservoarr.py" = ["SIM105", "SIM300"]

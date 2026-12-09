@@ -14,6 +14,12 @@ permissions:
   contents: write
   actions: write    # gh workflow run registry-pr.yml (final step)
 
+concurrency:
+  # One build per tag at a time: two would both find no release yet, and
+  # the second upload would fail on the first one's files.
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -64,7 +70,8 @@ jobs:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           set -eu
-          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct "$TAG")
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct "$TAG")
+          export SOURCE_DATE_EPOCH
           SHA256=$(./tools/build_zip.sh)
           echo "out=reservoarr-${VERSION}.zip" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
@@ -102,30 +109,67 @@ jobs:
           ```
           EOF
 
+      - name: Refuse to replace published files with different ones
+        # A re-run for a tag that is already released rebuilds the same files
+        # (the zip recipe is reproducible), and the next step leaves the
+        # uploaded ones alone (overwrite_files: false). If a rebuild differs,
+        # the release body would list sha256s the downloads don't have, and
+        # anyone who pinned the old ones would break: fail instead.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          ZIP: ${{ steps.zip.outputs.out }}
+        run: |
+          set -euo pipefail
+          # Only a 404 means no release yet: on any other error the files
+          # can't be checked, so stop rather than upload a body that may
+          # not match them.
+          if ! assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name' 2>api-error.txt); then
+            if grep -q "HTTP 404" api-error.txt; then
+              echo "no release for $TAG yet"
+              exit 0
+            fi
+            cat api-error.txt >&2
+            exit 1
+          fi
+          mkdir published
+          for f in "$ZIP" reservoarr.py; do
+            if ! grep -qxF "$f" <<<"$assets"; then
+              continue
+            fi
+            gh release download "$TAG" -p "$f" -D published
+            if ! cmp -s "$f" "published/$f"; then
+              echo "::error::$f on release $TAG differs from this rebuild ($(sha256sum "published/$f" | awk '{print $1}') published, $(sha256sum "$f" | awk '{print $1}') rebuilt). Not replacing it. Delete the asset by hand first if the replacement is intended."
+              exit 1
+            fi
+            echo "$f: identical to the published one"
+          done
+
       - name: Create/update release
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b  # v3.0.1
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: ${{ steps.ver.outputs.tag }}
           body_path: release-body.md
+          # Never delete and re-upload a published file (the default): the
+          # step above has checked that a rebuild is identical.
+          overwrite_files: false
           files: |
             ${{ steps.zip.outputs.out }}
             reservoarr.py
 
       - name: Dispatch registry-pr.yml (open the Dispatcharr/Plugins bump PR)
-        # Why an explicit dispatch and not registry-pr.yml's workflow_run trigger:
+        # Why an explicit dispatch and not a workflow_run trigger there:
         # auto-tag.yml dispatches this build with `--ref "$TAG"`, so this run is
-        # associated with a TAG, not a branch. GitHub's workflow_run event does
-        # not fire for tag-associated triggering runs, so registry-pr.yml's
-        # workflow_run trigger never sees this release (see issue #43). Dispatch
-        # it here instead, as the LAST step — registry-pr.yml validates that the
+        # associated with a TAG, not a branch, and GitHub's workflow_run event
+        # does not fire for tag-associated triggering runs (see issue #43).
+        # Dispatch it here instead, as the LAST step — registry-pr.yml validates that the
         # release asset URL is reachable, so it must run only after the release
         # and its assets exist. This mirrors auto-tag.yml → release.yml, and
         # `gh workflow run` (the workflow_dispatch API) DOES trigger downstream
         # workflows even under GITHUB_TOKEN — unlike push/PR events. registry-pr
         # runs on the default branch (main) and takes the tag as an input, so no
-        # --ref is needed. It is idempotent, so if its workflow_run fallback ever
-        # does fire (a branch-triggered release), the duplicate is harmless.
+        # --ref is needed.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}

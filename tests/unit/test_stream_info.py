@@ -75,7 +75,7 @@ def watch(load, capsys):
     def _watch(text, **env):
         resv = load(RESV_STREAM_INFO="1", **env)
         corrupt = []
-        resv.stderr_watcher(FakeFfmpeg(text), corrupt.append)
+        resv.stderr_watcher(FakeFfmpeg(text), lambda dts, stream: corrupt.append(dts))
         log = Path(resv.LOG_FILE)
         return capsys.readouterr().err.splitlines(), log.read_text() if log.exists() else "", corrupt
     return _watch

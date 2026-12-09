@@ -6,12 +6,14 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Cancel in-progress runs when a new push lands on the same ref. Saves CI
-# minutes when force-pushing to a PR branch. NOT applied to release.yml —
-# never cancel a release mid-build.
+# On a PR, a new push cancels the run for the one before: saves CI minutes
+# when force-pushing a branch. Every other run (main, a manual dispatch) gets
+# a group of its own, so nothing cancels or replaces it: each commit on main
+# keeps its own result. NOT applied to release.yml — never cancel a release
+# mid-build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -59,6 +61,21 @@ jobs:
               - 'LICENSE'
               - 'README.md'
 
+      # A manual run is a request to run everything, whatever paths-filter
+      # makes of it: without a PR it compares what the checkout has, which
+      # depends on the branch and the fetch depth, and could come out
+      # docs-only and skip the tests while the run still goes green.
+      - name: Decide which steps run
+        id: run
+        env:
+          EVENT: ${{ github.event_name }}
+          CODE: ${{ steps.changes.outputs.code }}
+          ZIP: ${{ steps.changes.outputs.zip }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then CODE=true ZIP=true; fi
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
         with:
           # Match the Python that actually runs in production: the Dispatcharr
@@ -88,32 +105,35 @@ jobs:
 
       # Heavy steps below — only on code changes. A doc-only PR exits here
       # with `test` green, satisfying branch protection without burning
-      # ~5 minutes on ffmpeg install + 7 e2e runs.
+      # minutes on the ffmpeg install and the e2e suite.
       - name: Install ffmpeg
-        if: steps.changes.outputs.code == 'true'
+        if: steps.run.outputs.code == 'true'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Generate synthetic fixture
-        if: steps.changes.outputs.code == 'true'
+        if: steps.run.outputs.code == 'true'
         run: just fixture
 
       - name: Unit tests
-        if: steps.changes.outputs.code == 'true'
+        if: steps.run.outputs.code == 'true'
         run: just test
 
       - name: End-to-end tests
-        if: steps.changes.outputs.code == 'true'
+        if: steps.run.outputs.code == 'true'
         run: just e2e
 
       # Reproducibility check: tools/build_zip.sh must produce byte-identical
-      # zips on identical inputs. Superlab's Renovate pins the deployed
-      # plugin by sha256, so a recipe regression would break the deploy
-      # path. Runs only on PRs touching zip-contents or the build recipe.
+      # zips on identical inputs. The release body and the registry PR carry
+      # the zip's sha256, and release.yml refuses to replace a published zip
+      # with a different one, so a recipe regression would break a release
+      # re-run. Runs only when zip contents or the build recipe changed, and
+      # on a manual run.
       # Two builds with the same SOURCE_DATE_EPOCH but separated by a
-      # touch on the source files — if the zip recipe leaks runner state
-      # (mtime, sort order, xattrs), the second sha will differ.
+      # touch and a chmod on the source files — if the zip recipe leaks
+      # runner state (mtime, mode, sort order, xattrs), the second sha will
+      # differ.
       - name: Reproducibility check (zip)
-        if: steps.changes.outputs.zip == 'true'
+        if: steps.run.outputs.zip == 'true'
         run: |
           set -eu
           export VERSION=0.0.0-ci
@@ -122,7 +142,10 @@ jobs:
           rm -rf stage reservoarr-${VERSION}.zip
           # Bump source-file mtimes so a recipe that forgot to pin them would diverge.
           find reservoarr.py plugin LICENSE README.md -type f -exec touch {} +
-          SHA2=$(./tools/build_zip.sh)
+          # And change their modes, as a checkout made under umask 002 has
+          # them: zip stores the mode, so the recipe must set it.
+          find reservoarr.py plugin LICENSE README.md -type f -exec chmod g+w {} +
+          SHA2=$(umask 077 && ./tools/build_zip.sh)
           if [ "$SHA1" != "$SHA2" ]; then
             echo "::error::zip recipe is not reproducible: sha1=$SHA1 sha2=$SHA2"
             exit 1
@@ -130,6 +153,6 @@ jobs:
           echo "::notice::zip recipe reproducible: $SHA1"
 
       - name: Note skipped heavy steps
-        if: steps.changes.outputs.code != 'true'
+        if: steps.run.outputs.code != 'true'
         run: |
           echo "::notice::Docs-only change detected — skipped ffmpeg install + unit/e2e suites. Lint + version-check still ran."

@@ -24,7 +24,6 @@ import re
 import secrets
 from pathlib import Path
 
-from apps.plugins.models import PluginConfig
 from core.models import StreamProfile
 
 logger = logging.getLogger(__name__)
@@ -43,8 +42,6 @@ class Plugin:
     plugin_dir = Path(__file__).resolve().parent
     src_script = plugin_dir / "reservoarr.py"
 
-    plugin_key = plugin_dir.name.replace(" ", "_").lower()
-
     @staticmethod
     def _parse_version(s):
         if not s:
@@ -55,12 +52,10 @@ class Plugin:
             return None
 
     def __init__(self):
-        try:
-            self.context = PluginConfig.objects.get(key=self.plugin_key)
-            self.settings = self.context.settings or {}
-        except PluginConfig.DoesNotExist:
-            self.context = None
-            self.settings = {}
+        # The settings come with each action (run()). Read from the database
+        # here they were never used, and a database error would have kept the
+        # plugin from loading, which is what the 6.10.2 fix is about.
+        self.settings = {}
 
         install_problem = self._ensure_installed()
         if install_problem:
