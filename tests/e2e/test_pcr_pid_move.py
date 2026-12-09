@@ -7,12 +7,13 @@ move arrives ~5s into the tune and the release reaches it ~20s later.
 
 Before, the clock stayed on the video PID and stopped there: from that point
 the cushion read 0 and `drift` fell a second per second, -20s by the 45s line.
-Now it moves, and drift loses only the stretch no PCR covered: one PCR
-interval where the PMT names the new PID, 2s more where it waits for the old
-PID's silence."""
+Now it moves once the old PID has been silent long enough, and drift loses only
+that stretch: half a second where the PMT names the new PID, 2s where it
+doesn't."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 
@@ -23,8 +24,8 @@ from .harness import REPO_ROOT, run_pipeline
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("announce, why", [
-    (True, "(the PMT names it now)"),
-    (False, "(no PCR on 0x100 for 2."),
+    (True, r"\(no PCR on 0x100 for 0\.\ds, the PMT names it\)"),
+    (False, r"\(no PCR on 0x100 for 2\.\ds\)"),
 ])
 def test_the_clock_follows_a_pcr_that_moves_to_another_pid(tmp_path, announce, why):
     source, moved = tmp_path / "source.ts", tmp_path / "moved.ts"
@@ -34,7 +35,8 @@ def test_the_clock_follows_a_pcr_that_moves_to_another_pid(tmp_path, announce, w
                     "--at", "30", *(["--announce"] if announce else [])], check=True, capture_output=True)
     run = run_pipeline(tmp_path, moved, rate_bps=400_000, duration_s=65)
     log = run.log_text()
-    assert f"pcr clock: moving from PID 0x100 to 0x1f0 {why}" in log, log
+    assert len(re.findall(r"pcr clock: moving ", log)) == 1, log
+    assert re.search(rf"pcr clock: moving from PID 0x100 to 0x1f0 {why}", log), log
     stats = run.stats_lines()
     assert len(stats) >= 4, log
     for s in stats[-2:]:                                              # the 45s and 60s lines, past the move

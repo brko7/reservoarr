@@ -118,14 +118,15 @@ STATS_EVERY_S = 15.0
 # step to 1/4..4x the byte-rate time, and a keyframe many times its share of the
 # bitrate was charged more than it plays for: 1-5% under realtime, for good.
 PCR_STEP_OVER_S = 0.25
-# The clock follows the PCR to another PID when a change in the PMT names that
-# PID, or when the PID it is on has sent no PCR for this many of its own recent
-# PCR steps, at least PCR_SILENT_MIN_S, while that PID ran a clock: steps of at
-# most PCR_RUN_STEP_MAX_S. Locked to the first carrier for good, a clock whose
-# PCR moved stopped, and the release went on at a stale byte rate with the
-# cushion reading 0.
+# The clock follows the PCR to another PID once the PID it is on has sent no
+# PCR it could take for PCR_SILENT_STEPS of its own recent PCR steps while the
+# other PID ran a clock (steps of at most PCR_RUN_STEP_MAX_S): at least
+# PCR_SILENT_NAMED_MIN_S for the PID the PMT names, PCR_SILENT_MIN_S for any
+# other. Locked to the first carrier for good, a clock whose PCR moved stopped,
+# and the release went on at a stale byte rate with the cushion reading 0.
 PCR_SILENT_STEPS = 3
 PCR_SILENT_MIN_S = 2.0
+PCR_SILENT_NAMED_MIN_S = 0.5
 PCR_RUN_STEP_MAX_S = 1.0
 # Time the release fell behind its pace (a dry reservoir, a write that blocked)
 # is owed to the player. Up to OWED_LINE_S goes out as fast as data comes in.
@@ -624,10 +625,8 @@ class TsParser:
         self.rate_marks = deque()                                     # (fed, cum_pcr), ~90s content span
         self.cush_marks = deque()                                     # (fed, cum_pcr, pace_s or None), popped as released
         self.pmt_pid = None
-        self.program = None                                           # program_number the PAT points the PMT PID at
+        self.program = None                                           # our program_number, where programs share the PMT PID
         self.pmt_pcr_pid = None                                       # PCR_PID the PMT names, None for none (0x1FFF)
-        self.pmt_last_pcr = None                                      # PCR_PID of the last PMT section
-        self.pcr_target = None                                        # a PID the PMT moved the PCR to, until the clock is there
         self.first_rap = None                                         # stream offset of the first video random-access packet
         self.tables = {}                                              # pid -> packets of the last whole PAT/PMT before first_rap
         self.table_pkts = {}                                          # pid -> packets of the PAT/PMT section being assembled
@@ -729,8 +728,6 @@ class TsParser:
         pcr = pcr_seconds(buf_, i)
         if self.pcr_pid is None:
             self.pcr_pid = pid                                        # lock onto the first PCR carrier
-            if pid == self.pcr_target:
-                self.pcr_target = None
         elif pid != self.pcr_pid and not self._moved_to(pid, pcr):
             return                                                    # one clock only
         if self.last_pcr is None:
@@ -774,31 +771,30 @@ class TsParser:
 
     def _moved_to(self, pid, pcr):
         """A PCR on another PID than the clock's: whether the clock moves there.
-        It moves when a change in the PMT names that PID, once: a PMT that goes
-        on naming a PID the clock has left is no reason to go back, and going
-        back and forth between a sparse PCR the PMT names and a dense one ran
-        the release fast. It also moves when the clock's PID has sent no PCR
-        the chain took while this one ran a clock (steps of at most
-        PCR_RUN_STEP_MAX_S) for PCR_SILENT_STEPS of the clock's own recent
-        steps, at least PCR_SILENT_MIN_S: a move the PMT doesn't announce, or a
-        clock PID that only sends garbage. A stray PCR, a jump, or PCRs alongside
-        the clock's own move nothing. The new chain starts as one after a
-        reconnect: no content counted for the seam, its bytes at the byte rate."""
-        if pid == self.pcr_target:
-            why = "the PMT names it now"
-            self.pcr_target = None
+        Only once the clock's PID has sent no PCR the chain took, while this one
+        ran a clock (steps of at most PCR_RUN_STEP_MAX_S), for PCR_SILENT_STEPS
+        of the clock's own recent steps: at least PCR_SILENT_NAMED_MIN_S if the
+        PMT names this PID, PCR_SILENT_MIN_S if not. That follows a move the
+        PMT announces, one it doesn't, and leaves a clock PID that only sends
+        garbage. A PID that still sends PCRs the chain takes keeps the clock
+        whatever the PMT says, so nothing makes it go back and forth (taking the
+        PMT's word at once ran the release fast where a sparse PCR it named and
+        a dense one elsewhere took turns); and a stray PCR, a jump, or PCRs
+        alongside the clock's own move nothing. The new chain starts as one
+        after a reconnect: no content counted for the seam, its bytes at the
+        byte rate."""
+        last, ran, count = self.others.get(pid, (pcr, 0.0, 0))
+        step = (pcr - last) % TS_WRAP_S
+        if step > PCR_RUN_STEP_MAX_S:
+            ran, count = 0.0, 0                                       # not a running clock: start over
         else:
-            last, ran, count = self.others.get(pid, (pcr, 0.0, 0))
-            step = (pcr - last) % TS_WRAP_S
-            if step > PCR_RUN_STEP_MAX_S:
-                ran, count = 0.0, 0                                   # not a running clock: start over
-            else:
-                ran += step
-            self.others[pid] = (pcr, ran, count + 1)
-            bar = max(PCR_SILENT_MIN_S, PCR_SILENT_STEPS * max(self.own_steps, default=0.0))
-            if count < PCR_SILENT_STEPS or ran < bar:
-                return False
-            why = f"no PCR on {self.pcr_pid:#x} for {ran:.1f}s"
+            ran += step
+        self.others[pid] = (pcr, ran, count + 1)
+        named = pid == self.pmt_pcr_pid
+        floor = PCR_SILENT_NAMED_MIN_S if named else PCR_SILENT_MIN_S
+        if count < PCR_SILENT_STEPS or ran < max(floor, PCR_SILENT_STEPS * max(self.own_steps, default=0.0)):
+            return False
+        why = f"no PCR on {self.pcr_pid:#x} for {ran:.1f}s" + (", the PMT names it" if named else "")
         log(f"pcr clock: moving from PID {self.pcr_pid:#x} to {pid:#x} ({why})", stderr=False)
         self.pcr_pid = pid
         self.last_pcr = None
@@ -874,9 +870,10 @@ class TsParser:
             if pmt_pid != self.pmt_pid:
                 self.psi.pop(self.pmt_pid, None)
                 self.pmt_pid = pmt_pid
-            # Only a stream of several programs needs telling their PMTs apart, and
-            # a single program's PMT may carry another number than its PAT entry.
-            self.program = program if len(programs) > 1 else None
+            # Programs that share one PMT PID have to be told apart by the number
+            # in each section. Only then: a PMT may carry another number than its
+            # PAT entry, and ffmpeg plays it.
+            self.program = program if any(p == pmt_pid for _, p in programs[1:]) else None
 
     def _pmt(self, section):
         """Our program's PMT: True when it was one."""
@@ -886,14 +883,7 @@ class TsParser:
         if self.program is not None and section[3] << 8 | section[4] != self.program:
             return False                                              # another program's PMT on the same PID
         pcr_pid = (section[8] & 0x1F) << 8 | section[9]
-        pcr_pid = None if pcr_pid == 0x1FFF else pcr_pid              # 0x1FFF: the program carries no PCR
-        # A change counts once two sections in a row carry it: PMTs that keep
-        # naming one PID and then the other (two muxers, an injected PMT) would
-        # otherwise move the clock at every section.
-        before, self.pmt_last_pcr = self.pmt_last_pcr, pcr_pid
-        if pcr_pid != self.pmt_pcr_pid and pcr_pid == before:
-            self.pmt_pcr_pid = pcr_pid
-            self.pcr_target = pcr_pid if pcr_pid != self.pcr_pid else None
+        self.pmt_pcr_pid = None if pcr_pid == 0x1FFF else pcr_pid    # 0x1FFF: the program carries no PCR
         j = 12 + ((section[10] & 0x0F) << 8 | section[11])
         video = audio = None
         while j + 5 <= stop:
