@@ -81,12 +81,15 @@ def test_ffmpeg_stopped_by_us_is_not_reported(resv, stream, capsys):
     assert "exited on its own" not in capsys.readouterr().err
 
 
-def test_a_dead_ffmpeg_wakes_a_pump_waiting_on_a_dry_reservoir(resv, stream):
+def test_a_dead_ffmpeg_wakes_a_pump_waiting_on_a_dry_reservoir(resv, stream, monkeypatch):
+    # The pump waits 0.5s per take on a dry reservoir, about as long as the
+    # spawn below takes: at that wait it woke by itself in time, and the test
+    # passed with the wake-up gone. At 60s only the shutdown can end it in time.
+    take = stream.reservoir.take
+    monkeypatch.setattr(stream.reservoir, "take", lambda timeout: take(timeout=60))
     t = threading.Thread(target=stream.pump, args=(FakeFfmpeg(), None), daemon=True)
     t.start()
     time.sleep(0.2)
     stream.watch_ffmpeg(spawn("import sys; sys.exit(1)"))
-    t0 = time.monotonic()
     t.join(3)
-    assert not t.is_alive()
-    assert time.monotonic() - t0 < 0.3, "woken by its own 0.5s timeout, not by the shutdown"
+    assert not t.is_alive(), "the shutdown did not wake the pump"

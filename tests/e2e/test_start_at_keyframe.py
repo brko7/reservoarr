@@ -40,7 +40,10 @@ def probed_size(path):
 # tunable can be reconsidered. Invariant #12's 8.3s-GOP channel opened with video
 # without +nobuffer: whether the probe finds an SPS depends on how much of the GOP
 # 500KB covers, so on the bitrate as much as on the GOP length.
-OFF = pytest.mark.xfail(strict=True, reason="#32: released mid-GOP, the 500KB probe has no SPS")
+# raises=AssertionError: only the probe assert counts as the expected failure,
+# not a harness or ffmpeg error that happens to break the run.
+OFF = pytest.mark.xfail(strict=True, raises=AssertionError,
+                        reason="#32: released mid-GOP, the 500KB probe has no SPS")
 
 
 @pytest.mark.e2e
