@@ -72,7 +72,8 @@ def main():
     ap.add_argument("rate", type=float, help="bytes/second the edge advances at (with --pcr: startup line only)")
     ap.add_argument("--pcr", action="store_true",
                     help="advance the edge at the capture's content time (its PCR), not at a fixed byte rate")
-    ap.add_argument("--port", type=int, default=8099)
+    ap.add_argument("--port", type=int, default=8099,
+                    help="0 takes a free port; the startup line names the one it got")
     ap.add_argument("--front", type=float, default=25.0,
                     help="seconds of front-load backlog per connection")
     # NOTE: all event times below are on the EDGE CLOCK, which starts at
@@ -153,6 +154,9 @@ def main():
             afc = (data[p + 3] >> 4) & 0x3
             if not (afc & 0x1):                     # CC only meaningful on payload packets
                 continue
+            if (data[p + 1] & 0x1F) << 8 | data[p + 2] == 0x1FFF:
+                continue                            # nor on null packets: reservoarr skips them, and a
+                                                    # burst of nulls left a window with no CC error
             data[p + 3] ^= 0x05                     # jump CC by 5 — guaranteed discontinuity
             corrupt_done += 1
             budget -= 1
@@ -208,7 +212,7 @@ def main():
 
     http.server.ThreadingHTTPServer.allow_reuse_address = True
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), H)
-    print(f"cdn_sim :{args.port} rate={rate:.0f}B/s pcr={args.pcr} capture={len(data) / 1e6:.0f}MB "
+    print(f"cdn_sim :{srv.server_address[1]} rate={rate:.0f}B/s pcr={args.pcr} capture={len(data) / 1e6:.0f}MB "
           f"dur={len(data) / rate:.0f}s stalls={stalls} freezes={freezes} outages={outages} eof_at={args.eof_at} "
           f"corrupt_from={args.corrupt_from} corrupt_rate={args.corrupt_rate}",
           flush=True)

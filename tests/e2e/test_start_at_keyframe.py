@@ -40,7 +40,11 @@ def probed_size(path):
 # tunable can be reconsidered. Invariant #12's 8.3s-GOP channel opened with video
 # without +nobuffer: whether the probe finds an SPS depends on how much of the GOP
 # 500KB covers, so on the bitrate as much as on the GOP length.
-OFF = pytest.mark.xfail(strict=True, reason="#32: released mid-GOP, the 500KB probe has no SPS")
+# raises=AssertionError: only the probe assert counts as the expected failure;
+# the checks before it fail with pytest.fail, and a harness or ffmpeg error
+# with its own exception, and either is reported as a failure.
+OFF = pytest.mark.xfail(strict=True, raises=AssertionError,
+                        reason="#32: released mid-GOP, the 500KB probe has no SPS")
 
 
 @pytest.mark.e2e
@@ -49,6 +53,8 @@ def test_long_gop_tune_probes_only_from_a_keyframe(tmp_path, long_gop_ts, on):
     run = run_pipeline(tmp_path, long_gop_ts, rate_bps=300_000, duration_s=25, front_s=10.0,
                        extra_env={"RESV_START_AT_KEYFRAME": on})
     log = run.log_text()
-    assert ("starting at the first video keyframe" in log) == (on == "1"), log
+    if ("starting at the first video keyframe" in log) != (on == "1"):
+        pytest.fail(f"RESV_START_AT_KEYFRAME={on} did not act as set:\n{log}")
+    if "Traceback" in run.resv_stderr:
+        pytest.fail(run.resv_stderr)
     assert probed_size(run.out_ts) == "1280,720", log
-    assert "Traceback" not in run.resv_stderr

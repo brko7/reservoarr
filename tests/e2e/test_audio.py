@@ -17,6 +17,13 @@ STOP_AT_S = 41
 FLOWING_PAST_S = 8
 
 
+def video_span(pts: list[float]) -> float:
+    """Seconds of video in the output, from its first frame: the output starts
+    on the wall clock, so the last PTS alone is thousands of seconds and says
+    nothing about where the video stopped. ffprobe unwraps the 33-bit PTS."""
+    return max(pts) - min(pts)
+
+
 def derive(synth_ts: Path, out: Path, audio_filter: str) -> Path:
     ffmpeg = os.environ.get("RESV_FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
     subprocess.run(
@@ -130,8 +137,8 @@ def test_fill_gaps_keeps_video_flowing_when_audio_stops(tmp_path, stop_ts):
         extra_env={"RESV_AUDIO_CODEC": "aac", "RESV_AUDIO_FILL_GAPS": "1"},
     )
 
-    video = ffprobe_video_pts(run.out_ts)
-    assert video[-1] > STOP_AT_S + FLOWING_PAST_S, f"video stopped at {video[-1]:.1f}s, audio ended at {STOP_AT_S}s"
+    video = video_span(ffprobe_video_pts(run.out_ts))
+    assert video > STOP_AT_S + FLOWING_PAST_S, f"video stopped at {video:.1f}s, audio ended at {STOP_AT_S}s"
 
 
 @pytest.mark.e2e
@@ -144,7 +151,7 @@ def test_fill_gaps_does_not_flood_a_far_jump_with_silence(tmp_path, jump_ts):
     packets = ffprobe_audio_packets(run.out_ts)
     video = ffprobe_video_pts(run.out_ts)
     audio_end = packets[-1][0] + packets[-1][1]
-    assert video[-1] > JUMP_AT_S + FLOWING_PAST_S, f"video stopped at {video[-1]:.1f}s"
+    assert video_span(video) > JUMP_AT_S + FLOWING_PAST_S, f"video stopped at {video_span(video):.1f}s"
     assert abs(audio_end - video[-1]) < 1.0, (
         f"audio ends at {audio_end:.1f}s, video at {video[-1]:.1f}s after a {JUMP_S}s jump"
     )
