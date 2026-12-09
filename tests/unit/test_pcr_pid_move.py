@@ -6,8 +6,9 @@ after an encoder restart, say) stopped the clock: no more marks, the release
 paced on a stale byte rate, the cushion read 0 and `drift` fell a second per
 second. Now the clock moves once its own PID has been silent for 3 of its own
 steps while another ran a clock: 0.5s at least where the PMT names that PID,
-2s where it doesn't. A PID that still sends PCRs the clock takes keeps it,
-whatever the PMT says, so nothing makes it go back and forth.
+2s where it doesn't, and only where the bytes bear the silence out. A PID
+whose PCRs keep coming at its usual spacing keeps the clock, whatever the PMT
+says.
 """
 from __future__ import annotations
 
@@ -176,6 +177,39 @@ def test_a_channel_with_sparse_pcrs_is_not_left_for_a_denser_pid(feed, moves):
     assert moves() == 0
 
 
+def test_runs_of_one_pids_packets_are_no_silence(feed, moves):
+    """A mux that sends 4s of video packets, then that 4s of audio, PCRs on
+    both (the PMT names the video's): the audio run is 4s of PCR time on 0.4s
+    of bytes. Taken as silence, the clock went to audio and back at each run,
+    counted content twice and released at ~0.6x realtime."""
+    runs = b"".join(clock(0x100, 10.0 + 4 * k, 14.0 + 4 * k, filler=9) + clock(0x110, 10.0 + 4 * k, 14.0 + 4 * k, filler=0)
+                    for k in range(15))
+    p = feed(pat(), pmt(0x100), runs)
+    assert moves() == 0
+    assert p.pcr_pid == 0x100
+    assert p.cum_pcr == pytest.approx(60.0 - 0.04, abs=0.01)
+
+
+def test_a_move_in_a_low_bitrate_stretch_is_still_followed(feed, moves):
+    """An encoder restart can move the PCR and send a slate at a fraction of
+    the bitrate: at 40% of the channel's average the silence is still borne
+    out (a quarter is the bar), and the move waits no longer than usual."""
+    p = feed(pat(), pmt(0x100), clock(0x100, 10.0, 40.0), clock(0x200, 40.0, 42.0, filler=1))
+    assert p.pcr_pid == 0x100
+    p = feed(clock(0x200, 42.0, 42.2, filler=1))
+    assert p.pcr_pid == 0x200
+    assert moves() == 1
+
+
+def test_the_bar_is_three_of_the_longest_recent_steps(feed):
+    """PCRs 0.1s and 0.9s apart by turns: three steps is 2.7s, not the 2s floor."""
+    uneven = b"".join(packet(0x100, 10.0 + k) + packet(0x100, 10.1 + k) for k in range(4))
+    p = feed(pat(), pmt(0x100), uneven, clock(0x200, 13.1, 15.6))
+    assert p.pcr_pid == 0x100, "moved after 2.5s without a PCR, under 3 of the 0.9s steps"
+    p = feed(clock(0x200, 15.6, 16.0))
+    assert p.pcr_pid == 0x200
+
+
 def test_a_pmt_without_a_pcr_pid_names_none(feed):
     p = feed(pat(), pmt(0x200), null())
     assert p.pmt_pcr_pid == 0x200
@@ -199,9 +233,11 @@ def test_a_sparse_pcr_the_pmt_names_and_a_dense_one_do_not_take_turns(feed, move
 
 def test_two_pcrs_on_another_pid_are_no_clock(feed, moves):
     """In a 1s gap in the clock's PCRs, the PID the PMT names sends two 0.6s
-    apart: past the 0.5s bar, but one step is not a running clock."""
-    p = feed(pat(), pmt(0x100), clock(0x100, 10.0, 12.0), pmt(0x200),
-             packet(0x200, 12.1), packet(0x200, 12.7), clock(0x100, 13.0, 15.0))
+    apart: past the 0.5s bar, with the bytes flowing as usual meanwhile, but
+    one step is not a running clock."""
+    gap = [packet(0x101, cc=n) for n in range(125)]                   # 1s of the channel's bytes
+    p = feed(pat(), pmt(0x100), clock(0x100, 10.0, 12.0), pmt(0x200), *gap[:20],
+             packet(0x200, 12.1), *gap[20:95], packet(0x200, 12.7), *gap[95:], clock(0x100, 13.0, 15.0))
     assert p.pcr_pid == 0x100
     assert moves() == 0
 

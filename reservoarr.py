@@ -124,10 +124,15 @@ PCR_STEP_OVER_S = 0.25
 # PCR_SILENT_NAMED_MIN_S for the PID the PMT names, PCR_SILENT_MIN_S for any
 # other. Locked to the first carrier for good, a clock whose PCR moved stopped,
 # and the release went on at a stale byte rate with the cushion reading 0.
+# The silence counts only where the bytes since the clock's last step, at the
+# byte rate, cover PCR_SILENT_BYTE_SHARE of it: a mux that sends seconds of one
+# PID's packets and then the next PID's (PCRs on both) is no silence, and moving
+# on it double-counted content and released at ~0.6x realtime.
 PCR_SILENT_STEPS = 3
 PCR_SILENT_MIN_S = 2.0
 PCR_SILENT_NAMED_MIN_S = 0.5
 PCR_RUN_STEP_MAX_S = 1.0
+PCR_SILENT_BYTE_SHARE = 0.25
 # Time the release fell behind its pace (a dry reservoir, a write that blocked)
 # is owed to the player. Up to OWED_LINE_S goes out as fast as data comes in.
 # Past that, all of it used to be written off, so a dry spell's seconds were lost to
@@ -728,11 +733,10 @@ class TsParser:
         pcr = pcr_seconds(buf_, i)
         if self.pcr_pid is None:
             self.pcr_pid = pid                                        # lock onto the first PCR carrier
-        elif pid != self.pcr_pid and not self._moved_to(pid, pcr):
+        elif pid != self.pcr_pid and not self._moved_to(pid, pcr, i):
             return                                                    # one clock only
         if self.last_pcr is None:
             self.last_pcr = pcr
-            self.others.clear()
             self._mark(i)
             return
         if pcr == self.last_pcr:                                      # duplicate packet (legal): not garbage
@@ -769,20 +773,20 @@ class TsParser:
                 self.reject_run = 0
                 self._mark(i)
 
-    def _moved_to(self, pid, pcr):
+    def _moved_to(self, pid, pcr, i):
         """A PCR on another PID than the clock's: whether the clock moves there.
         Only once the clock's PID has sent no PCR the chain took, while this one
         ran a clock (steps of at most PCR_RUN_STEP_MAX_S), for PCR_SILENT_STEPS
         of the clock's own recent steps: at least PCR_SILENT_NAMED_MIN_S if the
-        PMT names this PID, PCR_SILENT_MIN_S if not. That follows a move the
-        PMT announces, one it doesn't, and leaves a clock PID that only sends
-        garbage. A PID that still sends PCRs the chain takes keeps the clock
-        whatever the PMT says, so nothing makes it go back and forth (taking the
-        PMT's word at once ran the release fast where a sparse PCR it named and
-        a dense one elsewhere took turns); and a stray PCR, a jump, or PCRs
-        alongside the clock's own move nothing. The new chain starts as one
-        after a reconnect: no content counted for the seam, its bytes at the
-        byte rate."""
+        PMT names this PID, PCR_SILENT_MIN_S if not; and only if the bytes since
+        then bear that silence out (PCR_SILENT_BYTE_SHARE). That follows a move
+        the PMT announces, one it doesn't, and leaves a clock PID that only
+        sends garbage. A PID whose PCRs keep coming at its usual spacing keeps
+        the clock whatever the PMT says (taking the PMT's word at once ran the
+        release fast where a sparse PCR it named and a dense one elsewhere took
+        turns), and a stray PCR, a jump, or PCRs alongside the clock's own move
+        nothing. The new chain starts as one after a reconnect: no content
+        counted for the seam, its bytes at the byte rate."""
         last, ran, count = self.others.get(pid, (pcr, 0.0, 0))
         step = (pcr - last) % TS_WRAP_S
         if step > PCR_RUN_STEP_MAX_S:
@@ -794,6 +798,9 @@ class TsParser:
         floor = PCR_SILENT_NAMED_MIN_S if named else PCR_SILENT_MIN_S
         if count < PCR_SILENT_STEPS or ran < max(floor, PCR_SILENT_STEPS * max(self.own_steps, default=0.0)):
             return False
+        rate = self.byte_rate()
+        if rate and self.rate_marks and (self.base + i - self.rate_marks[-1][0]) / rate < PCR_SILENT_BYTE_SHARE * ran:
+            return False                                              # one PID's run of packets, not silence
         why = f"no PCR on {self.pcr_pid:#x} for {ran:.1f}s" + (", the PMT names it" if named else "")
         log(f"pcr clock: moving from PID {self.pcr_pid:#x} to {pid:#x} ({why})", stderr=False)
         self.pcr_pid = pid
