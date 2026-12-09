@@ -92,10 +92,10 @@ def test_a_corrupt_dts_older_than_two_minutes_no_longer_counts(resv, stream, mon
     clock = [1000.0]
     monkeypatch.setattr(resv.time, "monotonic", lambda: clock[0])
     up = stream.upstream
-    for step in (0.0, 61.0, 60.0):                                    # the first is 121s old at the third
+    for step in (0.0, 2.0, 119.0):                                    # the first is 121s old at the third
         clock[0] += step
         up.register_corrupt(7)
     assert up.take_request() is None
-    clock[0] += 1.0
-    up.register_corrupt(7)                                            # three within 120s
+    clock[0] += 0.5
+    up.register_corrupt(7)                                            # the second is 119.5s old: three in 120s
     assert up.take_request() is True

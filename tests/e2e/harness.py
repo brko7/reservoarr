@@ -24,6 +24,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RESERVOIR = REPO_ROOT / "reservoarr.py"
 CDN_SIM = REPO_ROOT / "tools" / "cdn_sim.py"
+SIGTERM_GRACE_S = 10.0
 
 
 def _start_cdn(argv: list[str]) -> tuple[subprocess.Popen, int, list[str]]:
@@ -35,21 +36,18 @@ def _start_cdn(argv: list[str]) -> tuple[subprocess.Popen, int, list[str]]:
     cdn = subprocess.Popen([*argv, "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True)
     lines: list[str] = []
-    started = threading.Event()
-
-    def read():
-        for line in cdn.stdout:
-            lines.append(line)
-            started.set()
-        started.set()
-
-    threading.Thread(target=read, daemon=True).start()
-    m = re.match(r"cdn_sim :(\d+) ", lines[0]) if started.wait(15) and lines else None
-    if not m:
-        cdn.kill()
+    m = None
+    for line in cdn.stdout:                                           # a warning may come first
+        lines.append(line)
+        m = re.match(r"cdn_sim :(\d+) ", line)
+        if m:
+            break
+    if not m:                                                         # EOF: it exited; the lines say why
         cdn.wait()
         raise RuntimeError(f"cdn_sim did not start: {''.join(lines)!r}")
-    return cdn, int(m[1]), lines
+    reader = threading.Thread(target=lines.extend, args=(cdn.stdout,), daemon=True)
+    reader.start()
+    return cdn, int(m[1]), lines, reader
 
 
 def _drain(src, chunks: list[bytes]) -> None:
@@ -176,7 +174,7 @@ def run_pipeline(
     # the 15s cadence — DON'T env-override it; the test durations are sized
     # around it. (If a future tweak adds an env knob, document and use it.)
 
-    cdn, port, cdn_lines = _start_cdn(cdn_argv)
+    cdn, port, cdn_lines, cdn_reader = _start_cdn(cdn_argv)
     url = f"http://127.0.0.1:{port}/sim-test"
     if claim_exit_first:
         (log_dir / f"dryexit-{hashlib.sha256(url.encode()).hexdigest()[:16]}").touch()
@@ -206,11 +204,18 @@ def run_pipeline(
             except subprocess.TimeoutExpired:
                 resv.terminate()                                      # what Dispatcharr sends
                 try:
-                    resv.wait(timeout=5)
+                    # Its own shutdown may take ffmpeg's 5s wait plus the 2s
+                    # relay drain: past that, something is stuck.
+                    resv.wait(timeout=SIGTERM_GRACE_S)
                 except subprocess.TimeoutExpired:
                     resv.kill()
                     resv.wait()
-                    raise RuntimeError("reservoarr was still running 5s after SIGTERM; killed it") from None
+                    err_reader.join(timeout=2)
+                    copier.join(timeout=2)
+                    err = b"".join(err_chunks).decode("utf-8", "replace")
+                    log = log_file.read_text() if log_file.exists() else ""
+                    raise RuntimeError(f"reservoarr was still running {SIGTERM_GRACE_S:.0f}s after SIGTERM; killed "
+                                       f"it.\nstderr tail:\n{err[-3000:]}\ndelaybuf.log tail:\n{log[-3000:]}") from None
                 wall = duration_s
                 exited_by_itself = False
             copier.join(timeout=10)
@@ -225,6 +230,7 @@ def run_pipeline(
         except subprocess.TimeoutExpired:
             cdn.kill()
             cdn.wait()
+        cdn_reader.join(timeout=3)
 
     return Run(out_ts=out_ts, log_file=log_file, cdn_stdout="".join(cdn_lines),
                resv_stderr=resv_err, duration_s=wall, arrivals=arrivals,

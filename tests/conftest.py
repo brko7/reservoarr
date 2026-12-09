@@ -15,6 +15,12 @@ from pathlib import Path
 
 import pytest
 
+# A stray RESV_* export in the developer's shell would change the module
+# constants every test reads (a RESV_MAX_BYTES can hang one); the e2e harness
+# strips them the same way. RESV_FFMPEG_BIN is a path, not a tunable.
+for _key in [k for k in os.environ if k.startswith("RESV_") and k != "RESV_FFMPEG_BIN"]:
+    del os.environ[_key]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RESERVOIR_PATH = REPO_ROOT / "reservoarr.py"
 FIXTURES = REPO_ROOT / "fixtures"

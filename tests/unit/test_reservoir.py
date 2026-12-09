@@ -29,7 +29,7 @@ def test_no_rate_before_two_arrivals(resv, stream, clock):
 
 
 def test_no_rate_from_a_window_under_five_seconds(resv, stream, clock):
-    arrive(stream, clock, 4.0, 500_000)
+    arrive(stream, clock, 5.0, 500_000)                               # 4.5s from the first mark to now
     assert stream.reservoir.in_rate() == resv.RATE_FLOOR
 
 
@@ -60,7 +60,15 @@ def test_the_rate_never_goes_under_the_floor(resv, stream, clock):
 
 # ----- RESV_MAX_BYTES -----
 
-def test_a_full_reservoir_holds_the_fetcher_until_the_pacer_takes(resv, stream):
+@pytest.fixture
+def only_a_notify_wakes(stream, monkeypatch):
+    """put() polls the cap once a second, so a test that waits 2s for it
+    passes with every wake-up gone. At 60s only a notify frees it in time."""
+    wait = stream.reservoir.cond.wait
+    monkeypatch.setattr(stream.reservoir.cond, "wait", lambda timeout=None: wait(60))
+
+
+def test_a_full_reservoir_holds_the_fetcher_until_the_pacer_takes(resv, stream, only_a_notify_wakes):
     resv.MAX_BYTES = 3 * resv.PACE_SLICE
     res = stream.reservoir
     res.put(b"a" * resv.MAX_BYTES)
@@ -76,7 +84,7 @@ def test_a_full_reservoir_holds_the_fetcher_until_the_pacer_takes(resv, stream):
     assert res.bytes == 2 * resv.PACE_SLICE + 188
 
 
-def test_a_stop_frees_a_fetcher_held_by_a_full_reservoir(resv, stream):
+def test_a_stop_frees_a_fetcher_held_by_a_full_reservoir(resv, stream, only_a_notify_wakes):
     resv.MAX_BYTES = resv.PACE_SLICE
     stream.reservoir.put(b"a" * resv.PACE_SLICE)
     t = threading.Thread(target=stream.reservoir.put, args=(b"b" * 188,), daemon=True)
