@@ -2,6 +2,18 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.12.0] — unreleased
+
+New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, codecs and audio layout again ([@carlomoretto27](https://github.com/carlomoretto27), [discussion #62](https://github.com/brko7/reservoarr/discussions/62)). With it off, nothing changes.
+
+- **The problem.** Dispatcharr takes these from the description of the input that ffmpeg prints at info level. reservoarr runs ffmpeg at `-loglevel warning`, so the stats stayed empty on every channel. The log level alone would not have been enough: reservoarr puts a prefix in front of ffmpeg's lines, and since 0.34.0 Dispatcharr saves the stats only at a line that starts with `Output #`. And on a tune that starts mid-GOP ffmpeg prints `Video: h264, none`, where Dispatcharr would save `none` as the pixel format, over a good value too.
+
+- **The change.** With `1`, ffmpeg runs at `-loglevel +level+info`, and reservoarr passes on the `Input #` line, the video and audio tracks, and the `Output #` line, without its prefix. Only if the video has a size; otherwise Dispatcharr gets nothing and keeps what it has. A track ffmpeg knows nothing about yet (`0 channels`) is left out. All other info lines are dropped, and warnings read as before.
+
+- **Use it with `RESV_START_AT_KEYFRAME=1`.** With reservoarr's ffmpeg probe settings on synthetic 6 Mbps H.264, ffmpeg 9.0.2 found the video size in 18 of 90 tunes started at a random point (GOPs of 2, 4 and 8s), and in all 37 started at a keyframe, five of them 20 Mbps 4K HEVC. On those five a large keyframe used up the 500KB probe: three came without fps and two without the audio, which a later tune can fill in, because Dispatcharr keeps the stats per stream. For the same reason a channel fills in after some tunes without `RESV_START_AT_KEYFRAME` too.
+
+- **Tests.** Unit (418 → 436): new `tests/unit/test_stream_info.py`, on lines recorded from ffmpeg. e2e: new `tests/e2e/test_stream_info.py`, an 8s-GOP channel started mid-GOP and at a keyframe.
+
 ## [6.11.0] — 2026-12-08
 
 Keyframes go out the way the source sent them, without a second copy of the video headers in front. iMPlayer drops frames on that copy ([@sm0keb0x](https://github.com/sm0keb0x), [discussion #46](https://github.com/brko7/reservoarr/discussions/46)). **This changes the ffmpeg command on every install.** New `RESV_DUMP_EXTRA` tunable, default `0`; `1` gives the old command.
