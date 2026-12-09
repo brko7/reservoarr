@@ -2,9 +2,9 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
-## [6.12.0] — unreleased
+## [6.12.0] — 2026-12-09
 
-New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, codecs and audio layout again ([@carlomoretto27](https://github.com/carlomoretto27), [discussion #62](https://github.com/brko7/reservoarr/discussions/62)). With it off, nothing changes.
+New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, codecs and audio layout again ([@carlomoretto27](https://github.com/carlomoretto27), [discussion #62](https://github.com/brko7/reservoarr/discussions/62)). With it off, nothing changes: the ffmpeg command is 6.11.0's. Below it, fixes from a review of the whole repository; of those, only the PCR one changes pacing, on a channel whose PCR moves to another PID.
 
 - **The problem.** Dispatcharr takes these from the description of the input that ffmpeg prints at info level. reservoarr runs ffmpeg at `-loglevel warning`, so the stats stayed empty on every channel. The log level alone would not have been enough: reservoarr puts a prefix in front of ffmpeg's lines, and since 0.34.0 Dispatcharr saves the stats only at a line that starts with `Output #`. And on a tune that starts mid-GOP ffmpeg prints `Video: h264, none`, where Dispatcharr would save `none` as the pixel format, over a good value too.
 
@@ -14,7 +14,7 @@ New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, 
 
 - **Tests.** Unit (418 → 439): new `tests/unit/test_stream_info.py`, on lines recorded from ffmpeg. e2e: new `tests/e2e/test_stream_info.py`, an 8s-GOP channel started mid-GOP and at a keyframe.
 
-- **Tested on a real Dispatcharr** (0.34.1 `dev` and `latest` images, ffmpeg 9.1 and 9.0.2, in a throwaway container with `tools/cdn_sim.py` as the provider): off, nothing is saved, as before. On, starting at a keyframe, the channel's stats carry the resolution, fps, codecs and audio. On, starting mid-GOP, the stats saved before stay as they were.
+- **Tested on a real Dispatcharr** (0.34.1 `dev` and `latest` images, ffmpeg 9.1 and 9.0.2, in a throwaway container with `tools/cdn_sim.py` as the provider): off, nothing is saved, as before. On, starting at a keyframe, the channel's stats carry the resolution, fps, codecs and audio. On, starting mid-GOP, the stats saved before stay as they were. Run again with this release's script and plugin: the plugin loads, **Generate Stream Profile** creates the profile, and the three cases come out the same.
 
 Fixes found by a review of the whole repository, none of them seen in production:
 
@@ -25,6 +25,7 @@ Fixes found by a review of the whole repository, none of them seen in production
 - **A closed stderr no longer kills a thread.** When Dispatcharr had closed reservoarr's stderr, the next log line raised `BrokenPipeError` in the thread that wrote it. The fetcher could die while the process went on, and so could the thread that reads ffmpeg's stderr: ffmpeg then blocked once 64KB of warnings piled up, and the stream froze.
 - **A partial write to ffmpeg is finished.** A raw write that took only part of a slice (a signal during a blocked write) lost the rest, and every later write was off the 188-byte grid (invariant #10).
 - **Plugin.** Loading the plugin no longer reads its settings from Dispatcharr's database. They were never used (each action brings its own), and a database error there kept the plugin from loading, the failure 6.10.2 fixed for the install step.
+- **Tests.** Unit (439 → 513): new `tests/unit/test_hardening.py` (settings that don't parse, a closed stderr, a partial write), `test_pcr_pid_move.py` (25, from the reviewers' cases, each rule failing a test when removed), `test_forced_reconnect.py` (the corrupt-loop flush through the real fetcher: deleting `reservoir.flush()` used to pass every test) and `test_reservoir.py` (`in_rate()` and the `RESV_MAX_BYTES` cap); the replay-skip flush case; a dead-ffmpeg test that passed with the wake-up deleted now waits 60s. e2e: new `tests/e2e/test_pcr_pid_move.py`, a capture whose PCR moves 30s in, announced and not; both fail on 6.11.0. The harness lets `cdn_sim` pick its own port, reads reservoarr's stderr while it runs, and fails a test whose reservoarr outlives SIGTERM by 10s, where it was killed silently. Three checks broke or checked nothing on the wall-clock timeline 6.7.0 brought: the player's lead read the output PCR's 33-bit wrap as a 26-hour drop, `test_audio`'s video-flow checks compared a wall-clock PTS with a content time and so always passed, and the timeline seam check could read a wrap between two runs as a jump back. `cdn_sim`'s CC corruption no longer spends a window on null packets, which left the #5 test with no errors to count now and then.
 
 ## [6.11.0] — 2026-12-08
 
