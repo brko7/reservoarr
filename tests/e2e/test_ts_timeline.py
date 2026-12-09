@@ -49,12 +49,12 @@ def test_the_next_process_continues_the_timeline(tmp_path, synth_ts):
     before, after = ffprobe_video_pts(first.out_ts), ffprobe_video_pts(second.out_ts)
     assert before and after, f"no video out\n{first.resv_stderr}\n{second.resv_stderr}"
 
-    assert min(after) > max(before), (
-        f"the second process went back in time: {max(before):.3f} -> {min(after):.3f}"
-    )
-    assert min(after) - max(before) < 10, (
-        f"the seam left a gap: {max(before):.3f} -> {min(after):.3f}"
-    )
+    # Each file is read on its own, and the timeline is on the wall clock: the
+    # PTS can wrap between the two, or ffprobe can shift one file's values
+    # under zero where it starts less than 60s before the wrap.
+    step = wrapped(min(after) - max(before))
+    assert step > 0, f"the second process went back in time: {max(before):.3f} -> {min(after):.3f}"
+    assert step < 10, f"the seam left a gap: {max(before):.3f} -> {min(after):.3f}"
     assert "ts timeline: channel 9 starts at" in second.log_text()
 
 
