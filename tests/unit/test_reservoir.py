@@ -94,3 +94,15 @@ def test_a_stop_frees_a_fetcher_held_by_a_full_reservoir(resv, stream, only_a_no
     stream.shutdown()
     t.join(2)
     assert not t.is_alive()
+
+
+def test_take_counts_only_the_time_it_waits_on_an_empty_reservoir(resv):
+    """The release starved: the pacer tells a dry reservoir from a write that
+    blocked by it. An empty reservoir alone is no such sign: on a channel with
+    no cushion it is empty between any two reads."""
+    reservoir = resv.Reservoir(threading.Event())
+    reservoir.put(b"\x47" * 188)
+    reservoir.take(timeout=0.5)
+    assert reservoir.waited == 0.0                                    # data waiting: no wait
+    reservoir.take(timeout=0.05)
+    assert 0.04 <= reservoir.waited < 0.5

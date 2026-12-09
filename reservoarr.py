@@ -146,14 +146,29 @@ PCR_SILENT_BYTE_MAX_S = 10.0
 # PAYBACK_FACTOR, only out of the cushion above PAYBACK_MIN_CUSHION_S, at most
 # PAYBACK_MAX_S of it, and what is still owed PAYBACK_EXPIRE_S after the last
 # spell is dropped: by then the player has rebuffered and Dispatcharr has acted.
-# Falling that far behind again while paying back drops it too: on a feed that
-# arrives in bursts the payback itself ran the reservoir dry before the next one,
-# and booked as a new spell it would do so on every burst.
+# A payback moves seconds from the cushion to the player; it makes none. On a
+# feed whose gaps need all of its cushion, the next gap then runs the reservoir
+# dry again: a re-fall. 6.10.0 to 6.12.1 dropped the whole debt at a re-fall,
+# the new spell too, for the rest of the tune, even where the feed calmed down a
+# minute later (discussion #46: a Buffer Budget at 3.4s for good with the cushion
+# at 4-12s). Now a re-fall while paying back, with the release starved (waiting
+# on an empty reservoir), holds the debt: it is paid back only out of the
+# cushion the last SPARE_WINDOW_S did not need (the lowest it went, less what was
+# paid back since; off the PCR clock, over a whole window) above SPARE_MARGIN_S,
+# or two reads' worth on a slow channel, and what is still held HELD_EXPIRE_S
+# after the last spell is dropped. Paid back as before, it ran the reservoir dry
+# at each gap, booked as a new spell every time.
+# Falling behind with data waiting while paying back is a write that blocked: a
+# downstream that takes no more than realtime. That debt is dropped, as before;
+# held, it was booked again every few seconds.
 OWED_LINE_S = 2.0
 PAYBACK_FACTOR = 1.5
 PAYBACK_MIN_CUSHION_S = 3.0
 PAYBACK_MAX_S = 15.0
 PAYBACK_EXPIRE_S = 120.0
+SPARE_WINDOW_S = 120.0
+SPARE_MARGIN_S = 1.0
+HELD_EXPIRE_S = 600.0
 # Ingest-side TS-corruption detector (#5): a sustained CC/sync error rate while
 # data still flows = wedged/corrupt upstream, detectable ~30s before the ffmpeg
 # stderr loop trigger. Log-only ("would-fire") until a 2nd real episode confirms
@@ -1025,6 +1040,7 @@ class Reservoir:
         self.dry_since = None                                         # when the release emptied it, None while it holds data
         self.dry_counted_to = 0.0                                     # empty time up to here has been reported
         self.dry_spells = []                                          # (spell length, part not reported yet) since take_dry()
+        self.waited = 0.0                                             # seconds take() waited on it empty (pump thread)
 
     @property
     def full(self):
@@ -1051,10 +1067,14 @@ class Reservoir:
         cond, so reading them together avoids a torn read). Returns (None, 0)
         on stop or once the fetcher has ended and the reservoir is drained,
         and (b"", released) when nothing arrived within `timeout`: the caller
-        keeps its telemetry going while the reservoir is dry."""
+        keeps its telemetry going while the reservoir is dry. The time it
+        waits is added to `waited`: the release starved, where an empty
+        reservoir alone may only be between two reads."""
         with self.cond:
             if not self.chunks and not self.eof and not self.stop.is_set():
+                start = time.monotonic()
                 self.cond.wait(timeout)
+                self.waited += time.monotonic() - start
             if self.stop.is_set() or (not self.chunks and self.eof):
                 return None, 0
             if not self.chunks:
@@ -1723,7 +1743,8 @@ class Pacer:
     when a drop in bitrate ended.
 
     Time the release falls behind its pace, while the reservoir is dry or a
-    write blocks, is owed to the player: see OWED_LINE_S and PAYBACK_*."""
+    write blocks, is owed to the player: see OWED_LINE_S, PAYBACK_*, SPARE_*
+    and HELD_EXPIRE_S."""
 
     def __init__(self, parser, reservoir, start_s=0.0):
         self.parser = parser
@@ -1737,6 +1758,11 @@ class Pacer:
         self.owed = 0.0                                               # seconds behind, once past OWED_LINE_S: paid back slower
         self.owed_at = 0.0                                            # when the last of it fell behind
         self.paid = 0.0                                               # of it paid back since then
+        self.paid_total = 0.0                                         # all ever paid back
+        self.held = False                                             # re-fell: paid back only out of spare()
+        self.lows = deque()                                           # [second, lowest cushion + paid_total in it]
+        self.waited_seen = 0.0                                        # reservoir.waited at the last slice
+        self.starved = 0.0                                            # of this fall behind, seconds waiting for data
         self.mark = None                                              # pacing-clock position charged up to, None = unanchored
         self.released_total = 0                                       # bytes out of the reservoir at the last measure()
         self.released_s = None                                        # content position at the last measure()
@@ -1763,6 +1789,8 @@ class Pacer:
         """Sleep off what releasing n more bytes costs: the content time they
         carry, at the release factor."""
         now = time.monotonic()
+        waited = self.reservoir.waited
+        wait, self.waited_seen = waited - self.waited_seen, waited     # on an empty reservoir since the last slice
         # Head start: HEADSTART_S seconds of *content* go out unpaced so
         # Plex gets its startup buffer fast; everything else of the CDN's
         # per-connection front-load burst stays banked in the reservoir.
@@ -1778,13 +1806,20 @@ class Pacer:
             return
         if self.last is None:
             self.last = now                                           # nothing before the first slice is owed
-        if self.owed and now - self.owed_at > PAYBACK_EXPIRE_S:
-            log(f"payback: dropped {self.owed:.1f}s still owed {PAYBACK_EXPIRE_S:.0f}s after the release fell "
-                f"behind; not enough cushion above {PAYBACK_MIN_CUSHION_S:g}s to pay it from", stderr=False)
+        self.track_spare(now, level.cush_pcr, wait > 0.0)
+        expire = HELD_EXPIRE_S if self.held else PAYBACK_EXPIRE_S
+        if self.owed and now - self.owed_at > expire:
+            why = ("the cushion never had that much to spare" if self.held
+                   else f"not enough cushion above {PAYBACK_MIN_CUSHION_S:g}s to pay it from")
+            log(f"payback: dropped {self.owed:.1f}s still owed {expire:.0f}s after the release fell behind; {why}",
+                stderr=False)
             self.owed = 0.0
+            self.held = False
         factor = release_factor(level.cush, now - self.release_start)
         if self.owed:                                                 # no floor under 1.0 while the player is owed
-            factor = max(factor, PAYBACK_FACTOR if level.cush > PAYBACK_MIN_CUSHION_S else 1.0)
+            can_pay = level.cush > PAYBACK_MIN_CUSHION_S and (
+                not self.held or self.spare(now) > max(SPARE_MARGIN_S, 2 * self.parser.chunk_s()))
+            factor = max(factor, PAYBACK_FACTOR if can_pay else 1.0)
         charge = n / level.rate                                       # content seconds this slice carries
         if level.pace_s is not None:
             if self.mark is not None:
@@ -1792,37 +1827,98 @@ class Pacer:
             self.mark = level.pace_s
         elif self.mark is not None:
             self.mark += charge
-        self.debt += charge / factor
-        if factor > 1.0 and self.owed:
-            # Content released at the factor takes 1/factor of its time: the
-            # rest is what the player gets back. A correction gives nothing back.
-            paid = min(max(charge, 0.0) * (1.0 - 1.0 / factor), self.owed)
+        # Content released at the factor takes 1/factor of its time: the rest
+        # is what the player gets back. A correction gives nothing back.
+        paid = min(max(charge, 0.0) * (1.0 - 1.0 / factor), self.owed) if factor > 1.0 and self.owed else 0.0
+        step = charge / factor - (now - self.last)                    # under 0: the release fell behind by that
+        self.debt += step
+        self.last = now
+        if step < 0.0:
+            # The part of it spent waiting for data. Waits that only keep up
+            # with the content (a feed at realtime and no cushion) are none.
+            self.starved += min(wait, -step)
+        if self.debt < -OWED_LINE_S:
+            # Too far behind to send at line speed: the reservoir was dry, or a
+            # write blocked. This slice went out late: it paid nothing back.
+            # Counted as paid, it made a spell that ended in a burst read as a
+            # fall behind while paying back.
+            self.fell_behind(now)
+            return
+        if paid:
             self.owed -= paid
             self.paid += paid
-        self.debt -= now - self.last
-        self.last = now
+            self.paid_total += paid
+            if self.owed <= 0.0:
+                self.owed = 0.0
+                self.held = False
+        if self.debt >= 0.0:
+            self.starved = 0.0                                        # on its pace: a fall behind starts here
         if self.debt > 0.005:
             # The debt stays: the next call takes the whole sleep off it, so an
             # oversleep is paid back. Zeroing it here lost every oversleep -
             # ~0.23ms per 12ms slice on Linux, 2% under the target rate on an
             # 8 Mbps channel, which a small player buffer runs dry on.
             time.sleep(self.debt)
-        elif self.debt < -OWED_LINE_S:
-            # Too far behind to send at line speed: the reservoir was dry, or a
-            # write blocked. It used to be written off here.
-            behind = -self.debt
-            self.debt = 0.0
-            if self.owed and self.paid:
-                log(f"payback: dropped {self.owed + behind:.1f}s; the release fell {behind:.1f}s behind again "
-                    f"while paying back", stderr=False)
-                self.owed = 0.0
+
+    def fell_behind(self, now):
+        """Book the release's fall behind its pace, more than OWED_LINE_S, as
+        owed to the player; it used to be written off. Falling behind again
+        while paying back with data waiting is a write that blocked: the debt
+        is dropped. Starved, the payback took cushion the feed needed: the
+        debt is held."""
+        behind = -self.debt
+        self.debt = 0.0
+        starved = self.starved >= behind / 2
+        self.starved = 0.0
+        paying = self.owed > 0.0 and self.paid > 0.0
+        if paying and not starved:
+            log(f"payback: dropped {self.owed + behind:.1f}s; the release fell {behind:.1f}s behind again while "
+                f"paying back, with data waiting (a write blocked)", stderr=False)
+            self.owed = 0.0
+            self.held = False
+        else:
+            self.owed = min(self.owed + behind, PAYBACK_MAX_S)
+            self.owed_at = now
+            if paying and not self.held:
+                self.held = True
+                log(f"payback: release {behind:.1f}s behind again while paying back, reservoir dry; "
+                    f"{self.owed:.1f}s owed, held: paid back only out of cushion the last "
+                    f"{SPARE_WINDOW_S:.0f}s did not need", stderr=False)
             else:
-                self.owed = min(self.owed + behind, PAYBACK_MAX_S)
-                self.owed_at = now
+                how = (f"held: paid back only out of cushion the last {SPARE_WINDOW_S:.0f}s did not need"
+                       if self.held else
+                       f"paid back at {PAYBACK_FACTOR:g}x from the cushion above {PAYBACK_MIN_CUSHION_S:g}s")
                 log(f"payback: release {behind:.1f}s behind its pace (reservoir dry or a write blocked); "
-                    f"{self.owed:.1f}s owed, paid back at {PAYBACK_FACTOR:g}x from the cushion above "
-                    f"{PAYBACK_MIN_CUSHION_S:g}s", stderr=False)
-            self.paid = 0.0
+                    f"{self.owed:.1f}s owed, {how}", stderr=False)
+        self.paid = 0.0
+
+    def track_spare(self, now, cush_pcr, waited):
+        """Keep the lowest cushion of each second for SPARE_WINDOW_S, plus what
+        had been paid back by then: less what has been paid back since, it is
+        how low the cushion would have gone had that been paid at the start.
+        Only off the PCR clock: a byte estimate is no cushion to pay from, and
+        without the PCR there is no telling how low it went, so the window
+        starts over. A slice that `waited` on an empty reservoir had no cushion
+        before it, however much arrived: a dry spell, or a flush that emptied
+        the reservoir at once, counts as a low of 0 at its end."""
+        if cush_pcr is None:
+            self.lows.clear()
+            return
+        low = self.paid_total + (0.0 if waited else cush_pcr)
+        if self.lows and now - self.lows[-1][0] < 1.0:
+            self.lows[-1][1] = min(self.lows[-1][1], low)
+        else:
+            self.lows.append([now, low])
+            while now - self.lows[0][0] > SPARE_WINDOW_S:
+                self.lows.popleft()
+
+    def spare(self, now):
+        """Seconds of cushion the last SPARE_WINDOW_S did not need: the lowest
+        it went, less what has been paid back since. Nothing until it has seen
+        a whole window."""
+        if not self.lows or now - self.lows[0][0] < SPARE_WINDOW_S - 1.0:
+            return 0.0
+        return min(low for _, low in self.lows) - self.paid_total
 
     def behind(self):
         """Seconds the release is behind its pace: still owed, plus what goes
