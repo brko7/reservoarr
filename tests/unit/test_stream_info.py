@@ -175,14 +175,17 @@ def test_the_corrupt_detector_sees_info_lines_too(watch):
     assert corrupt == [5]
 
 
-def test_a_crafted_line_does_not_hold_up_the_watcher(watch):
-    """CodeQL on the first version of LEVEL_TAG_RE: the time doubled with every
-    repetition, 2.6s at 24."""
-    line = "[ @ @ ] " * 24 + "x"
+@pytest.mark.parametrize("regex, line", [
+    ("LEVEL_TAG_RE", "[ @ @ ] " * 24 + "x"),
+    ("PROBED_TRACK_RE", "Stream #" + ": Audio: " * 20_000),
+    ("PROBED_TRACK_RE", "Stream #" + ": Video: a, " * 20_000),
+])
+def test_a_crafted_line_does_not_hold_up_the_watcher(load, regex, line):
+    """The first versions took 2.6s or more on each of these."""
+    pattern = getattr(load(), regex)
     t0 = time.monotonic()
-    err, _, _ = watch(line + "\n")
+    assert pattern.match(line) is None
     assert time.monotonic() - t0 < 1
-    assert err == [f"[delaybuf] ffmpeg: {line}"]
 
 
 def test_progress_lines_with_ffmpeg_stats_too(watch):

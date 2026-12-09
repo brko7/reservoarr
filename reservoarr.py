@@ -173,7 +173,7 @@ STREAM_INFO = os.getenv("RESV_STREAM_INFO", "0") == "1"
 LEVEL_TAG_RE = re.compile(r"((?:\[[^]]* @ [0-9a-fx]+\] )*)\[(info|warning|error|fatal|panic)\](?: |$)")
 # A track ffmpeg's probe knows nothing about yet reads `Video: h264, none` or
 # `Audio: aac, 0 channels`, and Dispatcharr would save that over good values.
-PROBED_TRACK_RE = re.compile(r"Stream #.*: (?:Video: [^,]+, (?!none\b).*\b\d{3,5}x\d{3,5}\b"
+PROBED_TRACK_RE = re.compile(r"Stream #(?:[^:]|:(?! ))*: (?:Video: [^,]+, (?!none\b).*\b\d{3,5}x\d{3,5}\b"
                              r"|Audio: .*\b[1-9]\d* Hz, (?!0 channels))")
 # Three lowercase letters (ISO 639-2) or nothing: ffmpeg's mpegts muxer writes
 # any other value as no tag at all, and "FRA" is stored as typed.

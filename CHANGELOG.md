@@ -12,7 +12,7 @@ New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, 
 
 - **Use it with `RESV_START_AT_KEYFRAME=1`.** With reservoarr's ffmpeg probe settings on synthetic 6 Mbps H.264, ffmpeg 9.0.2 found the video size in 18 of 90 tunes started at a random point (GOPs of 2, 4 and 8s), and in all 37 started at a keyframe, five of them 20 Mbps 4K HEVC. On those five a large keyframe used up the 500KB probe: three came without fps and two without the audio, which a later tune can fill in, because Dispatcharr keeps the stats per stream. For the same reason a channel fills in after some tunes without `RESV_START_AT_KEYFRAME` too.
 
-- **Tests.** Unit (418 → 437): new `tests/unit/test_stream_info.py`, on lines recorded from ffmpeg. e2e: new `tests/e2e/test_stream_info.py`, an 8s-GOP channel started mid-GOP and at a keyframe.
+- **Tests.** Unit (418 → 439): new `tests/unit/test_stream_info.py`, on lines recorded from ffmpeg. e2e: new `tests/e2e/test_stream_info.py`, an 8s-GOP channel started mid-GOP and at a keyframe.
 
 ## [6.11.0] — 2026-12-08
 
