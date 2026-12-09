@@ -235,12 +235,13 @@ AUDIO_LANG_OK = re.fullmatch(r"[a-z]{3}", AUDIO_LANG) is not None
 # others, for up to max_interleave_delta: 10s unless set. A channel whose audio
 # stopped or had a hole held its video that long: the output went quiet for the
 # length of the hole, up to 10s, and where the audio did not come back the
-# picture ran 10s late for the rest of the tune, with every counter of ours at
-# 0 (ffmpeg kept reading). 1s is the MPEG-TS buffer model's limit on how long
-# data may wait in a decoder's buffer, so a compliant source needs no more
-# reordering than that. Never 0: that holds the video for as long as the audio
-# is missing.
-MUX_INTERLEAVE_US = "1000000"
+# picture ran 10s late for the rest of the tune; only aholes showed anything
+# (ffmpeg kept reading). 10s is also as far as the MPEG-TS buffer model lets
+# H.264, HEVC and AAC run apart in the stream, so 2s is a trade-off, not a
+# limit from the standard: a source that sends its video more than 2s ahead of
+# its audio now gets the excess as audio arriving late against the output's
+# PCR. Never 0: that holds the video for as long as the audio is missing.
+MUX_INTERLEAVE_US = "2000000"
 
 FFMPEG_CMD = [
     FFMPEG_BIN, "-hide_banner", "-loglevel", "+level+info" if STREAM_INFO else "warning",

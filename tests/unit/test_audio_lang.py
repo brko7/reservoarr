@@ -19,7 +19,7 @@ DEFAULT_TAIL = [
     "-map", "0:v", "-map", "0:a:0",
     "-c:v", "copy",
     "-c:a", "ac3", "-b:a", "192k", "-ac", "2",
-    "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-max_interleave_delta", "1000000", "pipe:1",
+    "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-max_interleave_delta", "2000000", "pipe:1",
 ]
 
 
