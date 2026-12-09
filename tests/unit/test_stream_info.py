@@ -75,7 +75,7 @@ def watch(load, capsys):
     def _watch(text, **env):
         resv = load(RESV_STREAM_INFO="1", **env)
         corrupt = []
-        resv.stderr_watcher(FakeFfmpeg(text), corrupt.append)
+        resv.stderr_watcher(FakeFfmpeg(text), lambda dts, stream: corrupt.append(dts))
         log = Path(resv.LOG_FILE)
         return capsys.readouterr().err.splitlines(), log.read_text() if log.exists() else "", corrupt
     return _watch
@@ -135,8 +135,7 @@ def test_other_audio_codecs(watch, line):
 
 def test_warnings_read_as_they_do_without_it(watch):
     """The level tag comes off, the second line of a warning and the folding
-    line have none, and the corrupt-loop detector still gets its dts, the
-    folded repeats included."""
+    line have none, and the corrupt-loop detector still gets its dts."""
     err, log, corrupt = watch(
         "[in#0/mpegts @ 0x767cc64000] [warning] Could not find codec parameters for stream 2 (Audio: aac, 0 channels): "
         "unspecified sample format\n"
@@ -159,7 +158,7 @@ def test_warnings_read_as_they_do_without_it(watch):
         "Invalid data found when processing input",
         "[delaybuf] ffmpeg: Killed",
     ]
-    assert corrupt == [210720] * 4                                    # the line, and 3 of its 7 repeats
+    assert corrupt == [210720]
     assert "[warning]" not in log and "[info]" not in log
 
 

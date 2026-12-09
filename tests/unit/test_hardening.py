@@ -7,8 +7,8 @@
   thread logged, and the fetcher or the pacer died of it.
 - A raw write to ffmpeg that took only part of a slice lost the rest, and every
   later write was off the 188-byte grid.
-- ffmpeg folds a repeated line into `Last message repeated N times`, and a loop
-  on one corrupt packet counted once.
+- The corrupt-loop watcher counted one dts across streams, and ordinary loss
+  reports the same dts on video and audio.
 """
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ def load(tmp_path, monkeypatch):
     ("RESV_REPLAY_MAX_S", "0", "REPLAY_MAX_S", 60.0),
     ("RESV_MAX_BYTES", "256MB", "MAX_BYTES", 256 * 1024 * 1024),
     ("RESV_MAX_BYTES", "0", "MAX_BYTES", 256 * 1024 * 1024),
+    ("RESV_MAX_BYTES", "9" * 400, "MAX_BYTES", 256 * 1024 * 1024),  # too big for a float: OverflowError
     ("RESV_PREFILL_BYTES", "1.5", "PREFILL_BYTES", 1536 * 1024),
     ("RESV_GIVEUP_TRIES", "-1", "GIVEUP_TRIES", 0),
     ("RESV_CC_ERR_PER_WIN", "0", "CC_ERR_PER_WIN", 3),
@@ -160,7 +161,7 @@ def test_the_pump_writes_whole_slices_through_a_pipe_that_takes_less(load):
     assert bytes(ff.stdin.got) == data
 
 
-# ----- ffmpeg's folded repeats -----
+# ----- the corrupt-loop watcher counts per stream -----
 
 class FakeFfmpeg:
     def __init__(self, text):
@@ -170,36 +171,23 @@ class FakeFfmpeg:
         self.stderr = io.FileIO(read_fd, "r")
 
 
-CORRUPT = "[mpegts @ 0x55d0c0a0] Packet corrupt (stream = 0, dts = 501541200).\n"
+def corrupt(stream, dts):
+    return (f"[in#0/mpegts @ 0x55d0c0a0] Packet corrupt (stream = {stream}, dts = {dts}).\n"
+            f"[in#0/mpegts @ 0x55d0c0b0] corrupt input packet in stream {stream}\n")
 
 
-def watched(resv, text):
-    seen = []
-    resv.stderr_watcher(FakeFfmpeg(text), seen.append)
-    return seen
-
-
-def test_a_folded_run_of_one_corrupt_packet_counts_each_repeat(load):
-    resv = load()
-    seen = watched(resv, CORRUPT + "    Last message repeated 2 times\n[h264 @ 0x1] no frame!\n")
-    assert seen == [501541200] * 3
-
-
-def test_a_long_folded_run_counts_up_to_the_detectors_limit(load):
-    resv = load()
-    seen = watched(resv, CORRUPT + "    Last message repeated 4000 times\n")
-    assert seen == [501541200] * (1 + resv.CORRUPT_REPEATS)
-
-
-def test_a_folded_run_of_another_line_does_not_count(load):
-    resv = load()
-    seen = watched(resv, CORRUPT + "[h264 @ 0x1] no frame!\n    Last message repeated 9 times\n")
-    assert seen == [501541200]
-
-
-def test_one_corrupt_packet_repeated_twice_now_reconnects_and_flushes(load):
+def test_one_dts_lost_on_two_streams_is_not_a_loop(load):
+    """Video and audio timestamps meet every 0.32s at 25fps and 48kHz, so
+    ordinary loss reports one dts on both; with a third stream that made three."""
     resv = load()
     stream = resv.Stream(resv.URL, resv.UA)
-    resv.stderr_watcher(FakeFfmpeg(CORRUPT + "    Last message repeated 2 times\n"),
-                        stream.upstream.register_corrupt)
+    text = corrupt(0, 2826000) + corrupt(1, 2826000) + corrupt(2, 2826000)
+    resv.stderr_watcher(FakeFfmpeg(text), stream.upstream.register_corrupt)
+    assert stream.upstream.take_request() is None
+
+
+def test_one_packet_corrupt_three_times_on_one_stream_is_a_loop(load):
+    resv = load()
+    stream = resv.Stream(resv.URL, resv.UA)
+    resv.stderr_watcher(FakeFfmpeg(corrupt(0, 2826000) * 3), stream.upstream.register_corrupt)
     assert stream.upstream.take_request() is True

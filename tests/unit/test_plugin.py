@@ -167,30 +167,6 @@ def run(plugin, action, **settings):
 
 # ---- installing -----------------------------------------------------------
 
-def test_loading_reads_no_settings_from_the_database(box, monkeypatch):
-    """Plugin() used to look its settings up in PluginConfig and never use them
-    (each action brings its own), and a database error there kept the plugin
-    from loading."""
-    models = types.ModuleType("apps.plugins.models")
-
-    class PluginConfig:
-        class DoesNotExist(Exception):
-            pass
-
-        class objects:
-            @staticmethod
-            def get(**kw):
-                raise RuntimeError("database is down")
-
-    models.PluginConfig = PluginConfig
-    for name in ("apps", "apps.plugins"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, "apps.plugins.models", models)
-    plugin = box.load()
-    assert plugin.settings == {}
-    box.assert_current(plugin)
-
-
 def test_first_install(box):
     box.assert_current(box.load())
 

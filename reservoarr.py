@@ -79,12 +79,12 @@ def env_num(name, default, kind=float, low=0, above=False, allow_inf=False):
         return default
     try:
         value = kind(raw)
-    except ValueError:
-        value = None
-    if (value is not None and not math.isnan(value) and (allow_inf or not math.isinf(value))
-            and (value > low if above else value >= low)):
-        return value
-    what = "a whole number" if kind is int else "a number"
+        if (not math.isnan(value) and (allow_inf or not math.isinf(value))   # OverflowError: an int too big for these
+                and (value > low if above else value >= low)):
+            return value
+    except (ValueError, OverflowError):
+        pass
+    what = "a whole number" if kind is int else "a number" if allow_inf else "a finite number"
     SETTING_WARNINGS.append(f"{name}={raw!r} is not {what} {'above' if above else 'of at least'} {low}; "
                             f"using the default, {default}")
     return default
@@ -195,9 +195,6 @@ FFMPEG_STATS = os.getenv("RESV_FFMPEG_STATS", "0") == "1"
 # lines from the warnings the rest of this file is about. The leading + keeps
 # ffmpeg's folding of repeated messages; without it a corruption storm logs each one.
 STREAM_INFO = os.getenv("RESV_STREAM_INFO", "0") == "1"
-# ffmpeg folds a line that repeats into this one, printed when another line comes.
-FOLDED_RE = re.compile(rb"\s*Last message repeated (\d+) times?\s*$")
-CORRUPT_REPEATS = 3                                                   # same corrupt dts this often in 120s: reconnect + flush
 LEVEL_TAG_RE = re.compile(r"((?:\[[^]]* @ [0-9a-fx]+\] )*)\[(info|warning|error|fatal|panic)\](?: |$)")
 # A track ffmpeg's probe knows nothing about yet reads `Video: h264, none` or
 # `Audio: aac, 0 channels`, and Dispatcharr would save that over good values.
@@ -312,8 +309,10 @@ def log(msg, stderr=True, file=True):
 
 def write_stderr(text):
     """Write to stderr, Dispatcharr's pipe. Once it has closed that pipe, a
-    write raised BrokenPipeError in whatever thread was logging, and the fetcher
-    or the pacer died of it while the process went on."""
+    write raised BrokenPipeError in whatever thread was logging. The fetcher or
+    the ffmpeg stderr watcher died of it while the process went on, and with the
+    watcher gone nobody read ffmpeg's stderr: ffmpeg blocked once 64KB of it
+    piled up, and the stream froze."""
     try:
         sys.stderr.write(text)
         sys.stderr.flush()
@@ -1339,17 +1338,20 @@ class Upstream:
         with self.lock:
             return self.flush_pending
 
-    def register_corrupt(self, dts):
+    def register_corrupt(self, dts, stream=0):
         """CDN edges sometimes wedge a single long-lived connection into serving
         the same corrupt packet in a loop, while fresh connections are clean
-        (verified live 2026-06-12). Same dts reported 3x => reconnect + flush."""
+        (verified live 2026-06-12). Same dts on the same stream reported 3x =>
+        reconnect + flush. The stream counts since 6.12.0: video and audio
+        timestamps meet every 0.32s at 25fps and 48kHz, so ordinary loss on both
+        reported one dts twice, and a third mapped stream could make it three."""
         now = time.monotonic()
         seen = self.corrupt_seen
-        seen.append((now, dts))
+        seen.append((now, (stream, dts)))
         while seen and now - seen[0][0] > 120:
             seen.popleft()
-        same = sum(1 for _, d in seen if d == dts)
-        if same >= CORRUPT_REPEATS:
+        same = sum(1 for _, d in seen if d == (stream, dts))
+        if same >= 3:
             self.request_reconnect(
                 f"corrupt-loop detected in stream (dts={dts} x{same}) - forcing upstream reconnect + buffer flush")
 
@@ -1522,17 +1524,13 @@ def pass_stream_info(header, line):
 
 
 def stderr_watcher(ff, on_corrupt):
-    """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand every
-    `Packet corrupt` dts to on_corrupt (the corrupt-loop detector). ffmpeg
-    prints a line that repeats only once, and `Last message repeated N times`
-    when a different line follows: those N count too. A loop on one corrupt
-    packet is such a run, and it used to count once."""
-    pat = re.compile(rb"Packet corrupt \(stream = \d+, dts = (\d+)\)")
+    """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand the dts
+    and stream of every `Packet corrupt` line to on_corrupt (the corrupt-loop
+    detector)."""
+    pat = re.compile(rb"Packet corrupt \(stream = (\d+), dts = (\d+)\)")
     header = []                                                       # pass_stream_info()'s
-    last_dts = None                                                   # dts of the line before, if it was a corrupt one
 
     def relay(raw):
-        nonlocal last_dts
         line = raw.decode("utf-8", "replace").rstrip()
         # Untagged lines (the second line of a warning, `Last message repeated`,
         # a crash message from outside ffmpeg's logger) go on as they are.
@@ -1548,19 +1546,9 @@ def stderr_watcher(ff, on_corrupt):
             # journal: at two lines a second it would rotate delaybuf.log
             # away from under the cushion telemetry it exists to keep.
             log(f"ffmpeg: {line}", file=not line.startswith("frame="))
-        folded = FOLDED_RE.match(raw)
-        if folded:
-            if last_dts is not None:
-                # Enough to reach the detector's count; a long run would
-                # otherwise fill its window with thousands of entries.
-                for _ in range(min(int(folded[1]), CORRUPT_REPEATS)):
-                    on_corrupt(last_dts)
-            last_dts = None
-            return
         m = pat.search(raw)
-        last_dts = int(m.group(1)) if m else None
         if m:
-            on_corrupt(last_dts)
+            on_corrupt(int(m.group(2)), int(m.group(1)))
 
     pending = b""
     while True:
