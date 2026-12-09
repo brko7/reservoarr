@@ -4,7 +4,8 @@ name: auto-tag
 # on main, then dispatches release.yml (the existing reproducible-zip build).
 # Skips quietly on non-release commits. Fails loud on drift between the
 # commit subject and pyproject.toml — that's the v6.2.0/v6.2.1 incident
-# class (see docs/INVARIANTS.md #11).
+# class (see docs/INVARIANTS.md #11) — and on a pyproject.toml version that
+# no tag carries, so a release can't stay untagged without a red run.
 #
 # Auth note: tags on this repo are NOT covered by the `main` ruleset
 # (ruleset 17943058 scopes only refs/heads/main), so the default
@@ -17,22 +18,20 @@ name: auto-tag
 on:
   push:
     branches: [main]
-    # A release requires bumping pyproject.toml (the version-sync gate
-    # forces plugin.json + plugin.py to follow). No pyproject change ⇒
-    # no version bump possible ⇒ no tag. Skipping the workflow entirely
-    # for docs/refactor/test merges keeps the Actions tab clean.
-    # The workflow's own path is included so edits to it get exercised
-    # immediately, not on the next pyproject bump.
-    paths:
-      - 'pyproject.toml'
-      - '.github/workflows/auto-tag.yml'
+    # Every push, no `paths:` filter: a `vX.Y.Z — …` merge that forgot
+    # `just bump` changes no pyproject.toml, and with a filter this workflow
+    # would not run at all, leaving that release without a tag and without a
+    # word. A non-release push exits after a few seconds.
 
 permissions:
   contents: write   # push the tag
   actions: write    # gh workflow run release.yml
 
 concurrency:
-  group: auto-tag-${{ github.ref }}
+  # One group per commit: a run for the next push must not wait behind this
+  # one, or replace it while it waits (GitHub keeps one pending run per
+  # group and cancels the older), which could drop a release commit's run.
+  group: auto-tag-${{ github.sha }}
   cancel-in-progress: false   # never cancel a tag mid-push
 
 jobs:
@@ -66,12 +65,25 @@ jobs:
           if [[ "$SUBJECT_LINE" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]]; then
             CAND="${BASH_REMATCH[1]}"
             echo "candidate version: $CAND"
+          elif [[ "$SUBJECT_LINE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            # `v6.12.0: …` or `v6.12.0—…`: meant as a release, but not the
+            # shape this workflow tags on. Fail rather than skip it.
+            echo "::error::commit subject \"$SUBJECT_LINE\" starts with a version but not with \"vX.Y.Z \" (a space after the version). No tag created: push the tag by hand (docs/RELEASING.md, Manual fallback)."
+            exit 1
           else
             echo "::notice::commit subject does not start with vX.Y.Z; not a release commit"
-            # Drift warning: pyproject moved but subject didn't claim a release.
-            # Catches accidental version bumps from doc/refactor PRs.
-            if [ -n "$LATEST_TAG" ] && [ "$PP_VERSION" != "${LATEST_TAG#v}" ]; then
-              echo "::warning::pyproject.toml version $PP_VERSION differs from latest tag $LATEST_TAG but commit subject \"$SUBJECT_LINE\" does not start with v$PP_VERSION. No tag created. If this was a release commit, retag manually."
+            # pyproject.toml carries a version no tag has. If the commit that
+            # last changed pyproject.toml claims that version, its own run
+            # tags it (it may still be running: runs don't wait for each
+            # other) or failed loudly. Otherwise a bump was merged without a
+            # release subject: fail until someone tags it or reverts it.
+            if [ -n "$LATEST_TAG" ] && ! git rev-parse -q --verify "refs/tags/v$PP_VERSION" >/dev/null; then
+              BUMP_SUBJECT="$(git log -1 --format=%s -- pyproject.toml)"
+              case "$BUMP_SUBJECT" in
+                "v$PP_VERSION "*) echo "::notice::v$PP_VERSION is not tagged yet; the run for \"$BUMP_SUBJECT\" tags it" ;;
+                *) echo "::error::pyproject.toml is at $PP_VERSION, which has no tag (latest is $LATEST_TAG), and the commit that set it (\"$BUMP_SUBJECT\") is not a v$PP_VERSION release commit. No tag created: tag it by hand (docs/RELEASING.md, Manual fallback) or revert the bump."
+                   exit 1 ;;
+              esac
             fi
             exit 0
           fi
@@ -85,11 +97,22 @@ jobs:
 
           TAG="v$CAND"
 
-          # Step 3: tag-exists short-circuit. Makes re-runs on the same
-          # commit idempotent (e.g., a Dependabot/Renovate push that
-          # accidentally re-triggers this workflow).
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "::notice::tag $TAG already exists, skipping"
+          # Step 3: the tag exists already. On this commit it is a re-run,
+          # perhaps of a run that pushed the tag and then failed to start the
+          # release build: dispatch release.yml again unless the release is
+          # there. On another commit it is a second merge claiming a released
+          # version, which must not pass quietly.
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            if [ "$(git rev-parse "$TAG^{commit}")" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $TAG already exists on $(git rev-parse --short "$TAG^{commit}"), not on this commit"
+              exit 1
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "::notice::tag $TAG and its release already exist, skipping"
+              exit 0
+            fi
+            gh workflow run release.yml --ref "$TAG" -f tag="$TAG"
+            echo "::notice::tag $TAG already existed without a release; dispatched release.yml"
             exit 0
           fi
 

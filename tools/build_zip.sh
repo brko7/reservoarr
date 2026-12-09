@@ -4,9 +4,10 @@
 # reproducibility check in ci.yml calls it twice to verify identical
 # inputs produce a byte-identical zip.
 #
-# Reproducibility matters because superlab's Renovate config pins the
-# deployed plugin by sha256. A re-build that produces a different zip
-# would invalidate the pin and break the deploy.
+# Reproducibility matters because the release body and the registry PR
+# publish the zip's sha256, and release.yml refuses to replace a published
+# zip with a different one: a re-build for an existing tag must produce the
+# same bytes.
 #
 # Inputs (env):
 #   VERSION         — semver string, e.g. "6.3.0" (no leading v). Required.
@@ -27,6 +28,8 @@
 #     pinned epoch before zipping, otherwise checkout-time mtimes leak in.
 #   - `TZ=UTC` removes locale-dependent timezone interpretation.
 #   - `LC_ALL=C` pins sort collation.
+#   - Explicit file modes (0644, 0755 for the script): zip stores them, and
+#     what `cp` and `chmod +x` give depends on the builder's umask.
 
 set -euo pipefail
 
@@ -46,7 +49,8 @@ cp plugin/logo.png "$STAGE/logo.png"
 cp reservoarr.py "$STAGE/reservoarr.py"
 cp LICENSE "$STAGE/LICENSE"
 cp README.md "$STAGE/README.md"
-chmod +x "$STAGE/reservoarr.py"
+chmod 0644 "$STAGE"/*
+chmod 0755 "$STAGE/reservoarr.py"
 
 export SOURCE_DATE_EPOCH TZ=UTC
 find stage/reservoarr -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
