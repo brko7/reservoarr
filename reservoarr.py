@@ -65,14 +65,39 @@ if len(sys.argv) < 2 or not sys.argv[1].strip():
 URL = sys.argv[1]
 UA = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2].strip() else "Mozilla/5.0"
 
+SETTING_WARNINGS = []                                                 # logged by main(): the log isn't set up yet
+
+
+def env_num(name, default, kind=float, low=0, above=False, allow_inf=False):
+    """A numeric RESV_* setting, or its default when the value is unusable.
+    Read straight, `RESV_TARGET_S=30s` stopped every tune at import, `0` divided
+    by zero at the first release and `nan` released the stream at line speed.
+    Now such a value is logged and the default used, as RESV_FLOOR does.
+    Unset or empty is the default, silently."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = kind(raw)
+        if (not math.isnan(value) and (allow_inf or not math.isinf(value))   # OverflowError: an int too big for these
+                and (value > low if above else value >= low)):
+            return value
+    except (ValueError, OverflowError):
+        pass
+    what = "a whole number" if kind is int else "a number" if allow_inf else "a finite number"
+    SETTING_WARNINGS.append(f"{name}={raw!r} is not {what} {'above' if above else 'of at least'} {low}; "
+                            f"using the default, {default}")
+    return default
+
+
 CHUNK = 188 * 512                                                     # TS-aligned ~94KB reads
 PACE_SLICE = 188 * 64                                                 # ~12KB write slices for smooth pacing
-PREFILL_BYTES = int(os.getenv("RESV_PREFILL_BYTES", str(1536 * 1024)))
-PREFILL_MAX_S = float(os.getenv("RESV_PREFILL_MAX_S", "3"))           # sniff only: Plex tuner bails ~15s
-MAX_BYTES = int(os.getenv("RESV_MAX_BYTES", str(256 * 1024 * 1024)))  # reservoir hard cap
-HEADSTART_S = float(os.getenv("RESV_HEADSTART_S", "5"))               # content-seconds released unpaced at start
-TARGET_S = float(os.getenv("RESV_TARGET_S", "30"))                    # reservoir level to hold
-GRACE_S = float(os.getenv("RESV_GRACE_S", "45"))                     # floor 1.0 this long, then FLOOR (see release_factor)
+PREFILL_BYTES = env_num("RESV_PREFILL_BYTES", 1536 * 1024, int)
+PREFILL_MAX_S = env_num("RESV_PREFILL_MAX_S", 3.0)                    # sniff only: Plex tuner bails ~15s
+MAX_BYTES = env_num("RESV_MAX_BYTES", 256 * 1024 * 1024, int, low=1)  # reservoir hard cap
+HEADSTART_S = env_num("RESV_HEADSTART_S", 5.0)                        # content-seconds released unpaced at start
+TARGET_S = env_num("RESV_TARGET_S", 30.0, above=True)                 # reservoir level to hold
+GRACE_S = env_num("RESV_GRACE_S", 45.0, allow_inf=True)               # floor 1.0 this long, then FLOOR (see release_factor)
 # Lowest release rate, as a multiple of the content rate, once GRACE_S is over.
 # Under 1.0 the reservoir banks content by feeding the player below realtime,
 # and every banked second comes out of the player's own buffer: a client with
@@ -115,12 +140,12 @@ PAYBACK_EXPIRE_S = 120.0
 # stderr loop trigger. Log-only ("would-fire") until a 2nd real episode confirms
 # the threshold; set RESV_TS_RECONNECT=1 to arm the forced reconnect.
 TS_RECONNECT = os.getenv("RESV_TS_RECONNECT", "0") == "1"
-CC_ERR_PER_WIN = int(os.getenv("RESV_CC_ERR_PER_WIN", "3"))           # CC errors per stats window = flagged
-SYNC_ERR_PER_WIN = int(os.getenv("RESV_SYNC_ERR_PER_WIN", "2"))       # sync losses per stats window = flagged
-TS_SUSTAIN_WINS = int(os.getenv("RESV_TS_SUSTAIN_WINS", "2"))         # consecutive flagged windows before acting
-STALL_S = float(os.getenv("RESV_STALL_S", "25"))                      # no-ingest watchdog (#4); >CDN burst-gap, <urlopen 30s; 0=off
-GIVEUP_TRIES = int(os.getenv("RESV_GIVEUP_TRIES", "0"))               # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
-DRY_EXIT_S = float(os.getenv("RESV_DRY_EXIT_S", "5"))                 # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
+CC_ERR_PER_WIN = env_num("RESV_CC_ERR_PER_WIN", 3, int, low=1)        # CC errors per stats window = flagged
+SYNC_ERR_PER_WIN = env_num("RESV_SYNC_ERR_PER_WIN", 2, int, low=1)    # sync losses per stats window = flagged
+TS_SUSTAIN_WINS = env_num("RESV_TS_SUSTAIN_WINS", 2, int, low=1)      # consecutive flagged windows before acting
+STALL_S = env_num("RESV_STALL_S", 25.0)                               # no-ingest watchdog (#4); >CDN burst-gap, <urlopen 30s; 0=off
+GIVEUP_TRIES = env_num("RESV_GIVEUP_TRIES", 0, int)                   # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
+DRY_EXIT_S = env_num("RESV_DRY_EXIT_S", 5.0)                          # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
 DRY_EXIT_EVERY_S = 1860.0                                             # at most one such exit per URL; over Dispatcharr's 1800s retry window
 DRY_SPELL_MIN_S = 0.5                                                 # shortest empty spell the stats line's dry= counts
 REJECT_MP4 = os.getenv("RESV_REJECT_MP4", "0") == "1"
@@ -144,7 +169,7 @@ AUDIO_FILL_GAPS = os.getenv("RESV_AUDIO_FILL_GAPS", "0") == "1"
 # mpegts muxer adds the probed ones, in the right place, to an H.264 IDR without any.
 DUMP_EXTRA = os.getenv("RESV_DUMP_EXTRA", "0") == "1"
 REPLAY_SKIP = os.getenv("RESV_REPLAY_SKIP", "0") == "1"
-REPLAY_MAX_S = float(os.getenv("RESV_REPLAY_MAX_S", "60"))
+REPLAY_MAX_S = env_num("RESV_REPLAY_MAX_S", 60.0, above=True)
 REPLAY_HOLD_BYTES = 1024 * 1024
 REPLAY_MIN_CUSHION_S = 3.0
 REPLAY_STEP_MAX_S = 10.0
@@ -279,8 +304,29 @@ def log(msg, stderr=True, file=True):
         except OSError:
             pass
     if stderr:
-        sys.stderr.write(f"[delaybuf] {msg}\n")
+        write_stderr(f"[delaybuf] {msg}\n")
+
+
+def write_stderr(text):
+    """Write to stderr, Dispatcharr's pipe. Once it has closed that pipe, a
+    write raised BrokenPipeError in whatever thread was logging. The fetcher or
+    the ffmpeg stderr watcher died of it while the process went on, and with the
+    watcher gone nobody read ffmpeg's stderr: ffmpeg blocked once 64KB of it
+    piled up, and the stream froze."""
+    try:
+        sys.stderr.write(text)
         sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def write_all(f, data):
+    """Write all of data to an unbuffered pipe. A raw write may take only part
+    of it (a signal during a blocked write), and the rest would be lost, with
+    every later write off the 188-byte grid (invariant #10)."""
+    view = memoryview(data)
+    while view:
+        view = view[f.write(view):]
 
 
 def ffmpeg_cmd(ts_offset=None):
@@ -1292,16 +1338,19 @@ class Upstream:
         with self.lock:
             return self.flush_pending
 
-    def register_corrupt(self, dts):
+    def register_corrupt(self, dts, stream=0):
         """CDN edges sometimes wedge a single long-lived connection into serving
         the same corrupt packet in a loop, while fresh connections are clean
-        (verified live 2026-06-12). Same dts reported 3x => reconnect + flush."""
+        (verified live 2026-06-12). Same dts on the same stream reported 3x =>
+        reconnect + flush. The stream counts since 6.12.0: video and audio
+        timestamps meet every 0.32s at 25fps and 48kHz, so ordinary loss on both
+        reported one dts twice, and a third mapped stream could make it three."""
         now = time.monotonic()
         seen = self.corrupt_seen
-        seen.append((now, dts))
+        seen.append((now, (stream, dts)))
         while seen and now - seen[0][0] > 120:
             seen.popleft()
-        same = sum(1 for _, d in seen if d == dts)
+        same = sum(1 for _, d in seen if d == (stream, dts))
         if same >= 3:
             self.request_reconnect(
                 f"corrupt-loop detected in stream (dts={dts} x{same}) - forcing upstream reconnect + buffer flush")
@@ -1349,6 +1398,10 @@ class Upstream:
             try:
                 if self.take_request():
                     self.reservoir.flush()
+                    # The replay held from the connection being dropped goes
+                    # with it. Reset only at the next connect, it came back into
+                    # the emptied reservoir when that connect failed.
+                    self.replay.arm(allowed=False)
                     flushed = True
                     log("flushed reservoir after corrupt-loop reconnect")
                 req = urllib.request.Request(self.url, headers={"User-Agent": self.ua})
@@ -1463,8 +1516,7 @@ def pass_stream_info(header, line):
         if any(": Video: " in track for track in header):
             for out in (*header, line):
                 log(f"ffmpeg: {out}", stderr=False)
-            sys.stderr.write("\n".join((*header, line)) + "\n")
-            sys.stderr.flush()
+            write_stderr("\n".join((*header, line)) + "\n")
         else:
             log("stream info not passed on: ffmpeg found no video size at the start of this tune")
     elif line.startswith("Input #") or PROBED_TRACK_RE.match(line):
@@ -1472,9 +1524,10 @@ def pass_stream_info(header, line):
 
 
 def stderr_watcher(ff, on_corrupt):
-    """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand every
-    `Packet corrupt` dts to on_corrupt (the corrupt-loop detector)."""
-    pat = re.compile(rb"Packet corrupt \(stream = \d+, dts = (\d+)\)")
+    """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand the dts
+    and stream of every `Packet corrupt` line to on_corrupt (the corrupt-loop
+    detector)."""
+    pat = re.compile(rb"Packet corrupt \(stream = (\d+), dts = (\d+)\)")
     header = []                                                       # pass_stream_info()'s
 
     def relay(raw):
@@ -1495,7 +1548,7 @@ def stderr_watcher(ff, on_corrupt):
             log(f"ffmpeg: {line}", file=not line.startswith("frame="))
         m = pat.search(raw)
         if m:
-            on_corrupt(int(m.group(1)))
+            on_corrupt(int(m.group(2)), int(m.group(1)))
 
     pending = b""
     while True:
@@ -1833,9 +1886,7 @@ class DecodeMonitor:
                     # The analyzer reaches the hole only now, up to a full queue
                     # after the drop: its errors from here are the drop's.
                     self.quiet_until = max(self.quiet_until, time.monotonic() + DECODE_DROP_QUIET_S)
-                view = memoryview(data)
-                while view:
-                    view = view[self.proc.stdin.write(view):]         # a raw pipe write can be partial
+                write_all(self.proc.stdin, data)
         except (OSError, ValueError):
             self.dead.set()
         try:
@@ -2075,7 +2126,7 @@ class Stream:
         with nothing left to release (dry_exit_due)."""
         pacer = Pacer(self.parser, self.reservoir, self.start_s)
         if head:
-            ff.stdin.write(head)                                      # PAT and PMT ahead of the keyframe
+            write_all(ff.stdin, head)                                 # PAT and PMT ahead of the keyframe
             if self.decode:
                 self.decode.feed(head)
         delivered = False
@@ -2092,7 +2143,7 @@ class Stream:
                 pacer.pace(len(d), level)
                 aligned, tail = align_to_188(tail, d)
                 if aligned:
-                    ff.stdin.write(aligned)
+                    write_all(ff.stdin, aligned)
                     if self.decode:
                         self.decode.feed(aligned)
                     out_since_stats += len(aligned)
@@ -2148,6 +2199,8 @@ class Stream:
 
 
 def main():
+    for warning in SETTING_WARNINGS:
+        log(warning)
     if AUDIO_LANG and not AUDIO_LANG_OK:
         log(f"RESV_AUDIO_LANG={AUDIO_LANG!r} is not a 3-letter code (e.g. fra); ignored")
     if FLOOR_REQUESTED and not FLOOR_OK:

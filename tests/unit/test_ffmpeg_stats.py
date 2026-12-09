@@ -32,7 +32,7 @@ def load(tmp_log_dir, **env):
     return mod
 
 
-def ignore(_dts):
+def ignore(*_):
     pass
 
 
@@ -85,7 +85,8 @@ def test_corruption_detector_still_sees_its_line(tmp_path, capsys):
     resv = load(tmp_path, RESV_FFMPEG_STATS="1")
     seen = []
 
-    resv.stderr_watcher(FakeFfmpeg([PROGRESS + b"Packet corrupt (stream = 0, dts = 501541200).\n"]), seen.append)
+    resv.stderr_watcher(FakeFfmpeg([PROGRESS + b"Packet corrupt (stream = 0, dts = 501541200).\n"]),
+                       lambda dts, stream: seen.append(dts))
     capsys.readouterr()
 
     assert seen == [501541200]
