@@ -231,6 +231,18 @@ AUDIO_LANG_OK = re.fullmatch(r"[a-z]{3}", AUDIO_LANG) is not None
 # width=0, players showed a blank frame with sound. Dropping the flag put the
 # same input back to a 0.05s seam. The reservoir already absorbs the latency
 # this was meant to save.
+# ffmpeg's muxer holds back the packets of one stream until it has those of the
+# others, for up to max_interleave_delta: 10s unless set. A channel whose audio
+# stopped or had a hole held its video that long: the output went quiet for the
+# length of the hole, up to 10s, and where the audio did not come back the
+# picture ran 10s late for the rest of the tune; only aholes showed anything
+# (ffmpeg kept reading). 10s is also as far as the MPEG-TS buffer model lets
+# H.264, HEVC and AAC run apart in the stream, so 2s is a trade-off, not a
+# limit from the standard: a source that sends its video more than 2s ahead of
+# its audio now gets the excess as audio arriving late against the output's
+# PCR. Never 0: that holds the video for as long as the audio is missing.
+MUX_INTERLEAVE_US = "2000000"
+
 FFMPEG_CMD = [
     FFMPEG_BIN, "-hide_banner", "-loglevel", "+level+info" if STREAM_INFO else "warning",
     *(["-stats"] if FFMPEG_STATS else ["-nostats"] if STREAM_INFO else []),   # at info the progress line is on by default
@@ -242,7 +254,7 @@ FFMPEG_CMD = [
     *AUDIO_ARGS[AUDIO_CODEC],
     *(["-af", "aresample=async=1"] if AUDIO_FILL_GAPS else []),
     *(["-metadata:s:a:0", f"language={AUDIO_LANG}"] if AUDIO_LANG_OK else []),
-    "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "pipe:1",
+    "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-max_interleave_delta", MUX_INTERLEAVE_US, "pipe:1",
 ]
 # Log-only: decode a copy of the released video in a second ffmpeg and log a
 # would-fire line when decoded pictures keep coming out damaged while the TS
