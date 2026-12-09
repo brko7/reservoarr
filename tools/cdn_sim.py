@@ -154,6 +154,9 @@ def main():
             afc = (data[p + 3] >> 4) & 0x3
             if not (afc & 0x1):                     # CC only meaningful on payload packets
                 continue
+            if (data[p + 1] & 0x1F) << 8 | data[p + 2] == 0x1FFF:
+                continue                            # nor on null packets: reservoarr skips them, and a
+                                                    # burst of nulls left a window with no CC error
             data[p + 3] ^= 0x05                     # jump CC by 5 — guaranteed discontinuity
             corrupt_done += 1
             budget -= 1
