@@ -135,7 +135,8 @@ def test_other_audio_codecs(watch, line):
 
 def test_warnings_read_as_they_do_without_it(watch):
     """The level tag comes off, the second line of a warning and the folding
-    line have none, and the corrupt-loop detector still gets its dts."""
+    line have none, and the corrupt-loop detector still gets its dts, the
+    folded repeats included."""
     err, log, corrupt = watch(
         "[in#0/mpegts @ 0x767cc64000] [warning] Could not find codec parameters for stream 2 (Audio: aac, 0 channels): "
         "unspecified sample format\n"
@@ -158,7 +159,7 @@ def test_warnings_read_as_they_do_without_it(watch):
         "Invalid data found when processing input",
         "[delaybuf] ffmpeg: Killed",
     ]
-    assert corrupt == [210720]
+    assert corrupt == [210720] * 4                                    # the line, and 3 of its 7 repeats
     assert "[warning]" not in log and "[info]" not in log
 
 

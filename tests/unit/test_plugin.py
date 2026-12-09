@@ -1,6 +1,6 @@
 """The Dispatcharr plugin (plugin/plugin.py) on storage that refuses things.
 
-Loads the real plugin.py with its two Django imports stubbed. `box` is one
+Loads the real plugin.py with its Django import stubbed. `box` is one
 install: /data/reservoarr is a folder under tmp_path, and a test sets up what is
 in it and what is refused before calling box.load(), which is what Dispatcharr
 does (Plugin()). An exception there is "This plugin has no configurable
@@ -96,14 +96,6 @@ class Box:
 
 @pytest.fixture
 def box(tmp_path, monkeypatch):
-    class DoesNotExist(Exception):
-        pass
-
-    class NoConfig:
-        @staticmethod
-        def get(**kw):
-            raise DoesNotExist
-
     profiles = []
 
     class Query:
@@ -113,9 +105,7 @@ def box(tmp_path, monkeypatch):
             return types.SimpleNamespace(first=lambda: hits[0] if hits else None)
 
     stubs = {
-        "apps": {}, "apps.plugins": {}, "core": {},
-        "apps.plugins.models": {
-            "PluginConfig": type("PluginConfig", (), {"DoesNotExist": DoesNotExist, "objects": NoConfig})},
+        "core": {},
         "core.models": {
             "StreamProfile": type("StreamProfile", (FakeProfile,), {"rows": profiles, "objects": Query})},
     }
@@ -176,6 +166,30 @@ def run(plugin, action, **settings):
 
 
 # ---- installing -----------------------------------------------------------
+
+def test_loading_reads_no_settings_from_the_database(box, monkeypatch):
+    """Plugin() used to look its settings up in PluginConfig and never use them
+    (each action brings its own), and a database error there kept the plugin
+    from loading."""
+    models = types.ModuleType("apps.plugins.models")
+
+    class PluginConfig:
+        class DoesNotExist(Exception):
+            pass
+
+        class objects:
+            @staticmethod
+            def get(**kw):
+                raise RuntimeError("database is down")
+
+    models.PluginConfig = PluginConfig
+    for name in ("apps", "apps.plugins"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "apps.plugins.models", models)
+    plugin = box.load()
+    assert plugin.settings == {}
+    box.assert_current(plugin)
+
 
 def test_first_install(box):
     box.assert_current(box.load())

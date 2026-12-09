@@ -14,6 +14,17 @@ New opt-in `RESV_STREAM_INFO=1`: Dispatcharr shows a channel's resolution, fps, 
 
 - **Tests.** Unit (418 → 439): new `tests/unit/test_stream_info.py`, on lines recorded from ffmpeg. e2e: new `tests/e2e/test_stream_info.py`, an 8s-GOP channel started mid-GOP and at a keyframe.
 
+- **Tested on a real Dispatcharr** (0.34.1 `dev` and `latest` images, ffmpeg 9.1 and 9.0.2, in a throwaway container with `tools/cdn_sim.py` as the provider): off, nothing is saved, as before. On, starting at a keyframe, the channel's stats carry the resolution, fps, codecs and audio. On, starting mid-GOP, the stats saved before stay as they were.
+
+Fixes found by a review of the whole repository, none of them seen in production:
+
+- **A numeric setting that doesn't parse no longer stops the stream.** `RESV_TARGET_S=30s` raised at import and every tune ended at once; `RESV_TARGET_S=0` divided by zero at the first release; `nan` released the stream at line speed, unpaced. The numeric `RESV_*` settings are now checked when the script starts: a value that does not parse, is out of range or is not finite is logged (`RESV_TARGET_S='30s' is not a number above 0; using the default, 30.0`) and the default is used, as `RESV_FLOOR` already did. `RESV_GRACE_S=inf` stays allowed. Negative values of `RESV_STALL_S` and `RESV_DRY_EXIT_S`, which turned them off, now read as the default; `0` turns them off.
+- **`RESV_REPLAY_SKIP=1`: a flush no longer lets the held replay back in.** When a corrupt-loop flush was followed by a reconnect that failed, the replay held back from the connection being dropped went into the reservoir the flush had just emptied, so some of the corrupt content played after all. It is now dropped with the reservoir.
+- **The corrupt-loop watcher counts ffmpeg's folded repeats.** ffmpeg prints a line that repeats only once, then `Last message repeated N times` when a different line follows. A loop on one corrupt packet is such a run, and it counted as one sighting instead of the three that trigger the reconnect and flush.
+- **A closed stderr no longer kills a thread.** When Dispatcharr had closed reservoarr's stderr, the next log line raised `BrokenPipeError` in the thread that wrote it, and the fetcher or the pacer could die while the process went on.
+- **A partial write to ffmpeg is finished.** A raw write that took only part of a slice (a signal during a blocked write) lost the rest, and every later write was off the 188-byte grid (invariant #10).
+- **Plugin.** Loading the plugin no longer reads its settings from Dispatcharr's database. They were never used (each action brings its own), and a database error there kept the plugin from loading, the failure 6.10.2 fixed for the install step.
+
 ## [6.11.0] — 2026-12-08
 
 Keyframes go out the way the source sent them, without a second copy of the video headers in front. iMPlayer drops frames on that copy ([@sm0keb0x](https://github.com/sm0keb0x), [discussion #46](https://github.com/brko7/reservoarr/discussions/46)). **This changes the ffmpeg command on every install.** New `RESV_DUMP_EXTRA` tunable, default `0`; `1` gives the old command.

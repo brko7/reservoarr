@@ -295,6 +295,41 @@ def test_a_held_replay_is_dropped_when_the_reservoir_is_being_flushed(resv, stre
     assert "connection ended before the seam" not in (tmp_path / "delaybuf.log").read_text()
 
 
+def test_a_held_replay_stays_dropped_when_the_connect_after_the_flush_fails(resv, stream, monkeypatch):
+    """The flush emptied the reservoir, but the held replay was reset only at
+    the next connect: when that connect failed, the replay of the connection
+    being dropped went into the emptied reservoir."""
+    resv.REPLAY_SKIP = True
+    resv.GIVEUP_TRIES = 0
+    stream.parser.pcr_pid = PID
+    stream.parser.last_pcr = SEAM
+    up = stream.upstream
+
+    class CorruptAtTheEnd(Replayed):
+        def read(self, size):
+            chunk = super().read(size)
+            if not chunk:
+                up.request_reconnect("t: corrupt-loop", flush=True)
+            return chunk
+
+    answers = [CorruptAtTheEnd(ts_stream(101.0, 109.0))]
+    attempts = []
+
+    def urlopen(*_a, **_k):
+        attempts.append(1)
+        if answers:
+            return answers.pop()
+        if len(attempts) == 3:
+            stream.stop.set()
+        raise OSError("refused")
+
+    monkeypatch.setattr(resv.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(resv.time, "sleep", lambda _s: None)
+    up.run()
+    assert len(attempts) == 3
+    assert stream.reservoir.in_total == 0
+
+
 class Ticks:
     def __init__(self, upstream, clock, count, arriving):
         self.upstream, self.clock, self.count, self.arriving = upstream, clock, count, arriving
