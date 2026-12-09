@@ -2,6 +2,15 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [Unreleased]
+
+New opt-in `RESV_CORRUPT_FAILOVER=1`: when the decode monitor (`RESV_DECODE_MONITOR`, 6.12.0) sees damaged pictures, the process exits so Dispatcharr can move the channel to its next stream. With it off, nothing changes.
+
+- **What reservoarr can and cannot do.** Dispatcharr picks the stream; a stream profile process can only end. Dispatcharr counts that as one failed attempt, starts the same URL again, and switches only after Max Retries (3 by default) within 30 minutes. A plain exit would just reconnect to the same damaged source. So the exit leaves a `corrupt-<hash>` file in `RESV_LOG_DIR`, and for 30s a process started on that URL exits at once, without fetching or starting ffmpeg: Dispatcharr's retries run out in a second or two and it switches.
+- **Channels with a single stream.** Dispatcharr has nowhere to go and ends the channel. There is no way for the script to know how many streams a channel has, so the setting is off by default and the docs say to use it only on profiles for channels with a backup from another source.
+- **Limits.** One failover per URL every 31 minutes, as with `RESV_DRY_EXIT_S`: a later would-fire in that time is logged and the process stays. If the marker cannot be written, the process stays too. It acts on the decode monitor's rule as it is (3 bursts in 60s, after a 20s tune-in grace), so H.264 and MPEG-2 only, and the earliest exit is about 40s into a tune. The TS-level detectors are unchanged.
+- **Tests.** Unit: new `tests/unit/test_corrupt_failover.py`. By hand, against `tools/cdn_sim.py` with an MPEG-2 capture whose video payload was damaged with CC intact: the process exited 40s in, and a second start on the same URL exited in 0.13s with no output.
+
 ## [6.12.1] — 2026-12-09
 
 The video no longer waits for missing audio. When a channel's audio stopped or had a hole, ffmpeg held the video back until the audio came back, for up to 10s: the output went quiet for as long as the hole, and where the audio did not come back, the picture ran 10s late for the rest of the tune. Now 2s at most. **This changes the ffmpeg command on every install.** No new tunables.
