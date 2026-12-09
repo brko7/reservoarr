@@ -127,12 +127,16 @@ PCR_STEP_OVER_S = 0.25
 # The silence counts only where the bytes since the clock's last step, at the
 # byte rate, cover PCR_SILENT_BYTE_SHARE of it: a mux that sends seconds of one
 # PID's packets and then the next PID's (PCRs on both) is no silence, and moving
-# on it double-counted content and released at ~0.6x realtime.
+# on it double-counted content and released at ~0.6x realtime. Only for the first
+# PCR_SILENT_BYTE_MAX_S of it: a run of one PID ends, a move lasts, and the byte
+# rate does not change while the clock waits, so a move to a feed at under a
+# quarter of the bitrate (a failover to an SD backup) was never followed.
 PCR_SILENT_STEPS = 3
 PCR_SILENT_MIN_S = 2.0
 PCR_SILENT_NAMED_MIN_S = 0.5
 PCR_RUN_STEP_MAX_S = 1.0
 PCR_SILENT_BYTE_SHARE = 0.25
+PCR_SILENT_BYTE_MAX_S = 10.0
 # Time the release fell behind its pace (a dry reservoir, a write that blocked)
 # is owed to the player. Up to OWED_LINE_S goes out as fast as data comes in.
 # Past that, all of it used to be written off, so a dry spell's seconds were lost to
@@ -779,7 +783,8 @@ class TsParser:
         ran a clock (steps of at most PCR_RUN_STEP_MAX_S), for PCR_SILENT_STEPS
         of the clock's own recent steps: at least PCR_SILENT_NAMED_MIN_S if the
         PMT names this PID, PCR_SILENT_MIN_S if not; and only if the bytes since
-        then bear that silence out (PCR_SILENT_BYTE_SHARE). That follows a move
+        then bear that silence out (PCR_SILENT_BYTE_SHARE), for up to
+        PCR_SILENT_BYTE_MAX_S of it. That follows a move
         the PMT announces, one it doesn't, and leaves a clock PID that only
         sends garbage. A PID whose PCRs keep coming at its usual spacing keeps
         the clock whatever the PMT says (taking the PMT's word at once ran the
@@ -799,7 +804,8 @@ class TsParser:
         if count < PCR_SILENT_STEPS or ran < max(floor, PCR_SILENT_STEPS * max(self.own_steps, default=0.0)):
             return False
         rate = self.byte_rate()
-        if rate and self.rate_marks and (self.base + i - self.rate_marks[-1][0]) / rate < PCR_SILENT_BYTE_SHARE * ran:
+        if (rate and self.rate_marks and ran < PCR_SILENT_BYTE_MAX_S
+                and (self.base + i + 188 - self.rate_marks[-1][0]) / rate < PCR_SILENT_BYTE_SHARE * ran):
             return False                                              # one PID's run of packets, not silence
         why = f"no PCR on {self.pcr_pid:#x} for {ran:.1f}s" + (", the PMT names it" if named else "")
         log(f"pcr clock: moving from PID {self.pcr_pid:#x} to {pid:#x} ({why})", stderr=False)

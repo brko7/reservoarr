@@ -201,6 +201,18 @@ def test_a_move_in_a_low_bitrate_stretch_is_still_followed(feed, moves):
     assert moves() == 1
 
 
+def test_a_move_to_a_feed_at_a_tenth_of_the_bitrate_is_followed_after_ten_seconds(feed, moves):
+    """A failover to a backup at 10% of the bitrate: the bytes never cover a
+    quarter of the silence, since the byte rate stays the old one while the
+    clock waits. A run of one PID's packets ends; a move lasts: after 10s the
+    bytes no longer hold it back."""
+    p = feed(pat(), pmt(0x100), clock(0x100, 10.0, 40.0, filler=9), clock(0x200, 40.0, 49.92, filler=0))
+    assert p.pcr_pid == 0x100
+    p = feed(clock(0x200, 49.92, 50.2, filler=0))
+    assert p.pcr_pid == 0x200
+    assert moves() == 1
+
+
 def test_the_bar_is_three_of_the_longest_recent_steps(feed):
     """PCRs 0.1s and 0.9s apart by turns: three steps is 2.7s, not the 2s floor."""
     uneven = b"".join(packet(0x100, 10.0 + k) + packet(0x100, 10.1 + k) for k in range(4))
