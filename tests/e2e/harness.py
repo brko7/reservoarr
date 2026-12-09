@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RESERVOIR = REPO_ROOT / "reservoarr.py"
 CDN_SIM = REPO_ROOT / "tools" / "cdn_sim.py"
 SIGTERM_GRACE_S = 10.0
+TS_WRAP_S = (1 << 33) / 90000.0                                       # the PCR base wraps every ~26.5h
 
 
 def _start_cdn(argv: list[str]) -> tuple[subprocess.Popen, int, list[str]]:
@@ -250,10 +251,14 @@ def player_lead(run: Run) -> list[tuple[float, float]]:
     """(wall s, lead s) for every PCR of the output: how far the content
     that has reached the player runs ahead of realtime, both clocks counted
     from the first output PCR. A player that starts with B seconds buffered
-    stalls once the lead falls more than B under where it started."""
+    stalls once the lead falls more than B under where it started.
+
+    The output starts on the wall clock (RESV_TS_WALLCLOCK), so a run can
+    cross the PCR's 33-bit wrap: a step back of more than half the span is
+    read as the wrap, not as the content jumping back ~26.5h."""
     data = run.out_ts.read_bytes()
     ends = [n for _, n in run.arrivals]
-    lead, first, pid0 = [], None, None
+    lead, first, pid0, last, base = [], None, None, None, 0.0
     for i in range(0, len(data) - 187, 188):
         if data[i] != 0x47 or not data[i + 3] & 0x20 or data[i + 4] < 7 or not data[i + 5] & 0x10:
             continue
@@ -263,6 +268,10 @@ def player_lead(run: Run) -> list[tuple[float, float]]:
             continue
         b = data[i + 6:i + 11]
         pcr = (b[0] << 25 | b[1] << 17 | b[2] << 9 | b[3] << 1 | b[4] >> 7) / 90000.0
+        if last is not None and pcr < last - TS_WRAP_S / 2:
+            base += TS_WRAP_S
+        last = pcr
+        pcr += base
         k = bisect.bisect_left(ends, i + 188)
         if k == len(ends):
             break
