@@ -118,6 +118,15 @@ STATS_EVERY_S = 15.0
 # step to 1/4..4x the byte-rate time, and a keyframe many times its share of the
 # bitrate was charged more than it plays for: 1-5% under realtime, for good.
 PCR_STEP_OVER_S = 0.25
+# The clock follows the PCR to another PID when a change in the PMT names that
+# PID, or when the PID it is on has sent no PCR for this many of its own recent
+# PCR steps, at least PCR_SILENT_MIN_S, while that PID ran a clock: steps of at
+# most PCR_RUN_STEP_MAX_S. Locked to the first carrier for good, a clock whose
+# PCR moved stopped, and the release went on at a stale byte rate with the
+# cushion reading 0.
+PCR_SILENT_STEPS = 3
+PCR_SILENT_MIN_S = 2.0
+PCR_RUN_STEP_MAX_S = 1.0
 # Time the release fell behind its pace (a dry reservoir, a write that blocked)
 # is owed to the player. Up to OWED_LINE_S goes out as fast as data comes in.
 # Past that, all of it used to be written off, so a dry spell's seconds were lost to
@@ -615,6 +624,10 @@ class TsParser:
         self.rate_marks = deque()                                     # (fed, cum_pcr), ~90s content span
         self.cush_marks = deque()                                     # (fed, cum_pcr, pace_s or None), popped as released
         self.pmt_pid = None
+        self.program = None                                           # program_number the PAT points the PMT PID at
+        self.pmt_pcr_pid = None                                       # PCR_PID the PMT names, None for none (0x1FFF)
+        self.pmt_last_pcr = None                                      # PCR_PID of the last PMT section
+        self.pcr_target = None                                        # a PID the PMT moved the PCR to, until the clock is there
         self.first_rap = None                                         # stream offset of the first video random-access packet
         self.tables = {}                                              # pid -> packets of the last whole PAT/PMT before first_rap
         self.table_pkts = {}                                          # pid -> packets of the PAT/PMT section being assembled
@@ -635,6 +648,8 @@ class TsParser:
         self.pcr_pid = None
         self.last_pcr = None
         self.reject_run = 0
+        self.others = {}                                              # pid -> (last PCR, seconds run, count) since pcr_pid's last
+        self.own_steps = deque(maxlen=8)                              # the clock's last accepted steps, on this PID
         self.video.last = self.audio.last = None
         self.video.head = self.audio.head = None
         self.psi = {}
@@ -711,13 +726,16 @@ class TsParser:
                     self.cc[pid] = (cc, False)
 
     def _pcr(self, buf_, i, pid, disc):
+        pcr = pcr_seconds(buf_, i)
         if self.pcr_pid is None:
             self.pcr_pid = pid                                        # lock onto the first PCR carrier
-        elif pid != self.pcr_pid:
+            if pid == self.pcr_target:
+                self.pcr_target = None
+        elif pid != self.pcr_pid and not self._moved_to(pid, pcr):
             return                                                    # one clock only
-        pcr = pcr_seconds(buf_, i)
         if self.last_pcr is None:
             self.last_pcr = pcr
+            self.others.clear()
             self._mark(i)
             return
         if pcr == self.last_pcr:                                      # duplicate packet (legal): not garbage
@@ -725,6 +743,7 @@ class TsParser:
         if disc:
             self.pcr_disc += 1
             self.last_pcr = pcr                                       # legal jump: re-anchor, no cum advance
+            self.others.clear()
             self._mark(i)
             return
         raw = pcr - self.last_pcr                                     # signed: small negatives = real rewind,
@@ -737,6 +756,9 @@ class TsParser:
             self.reject_run = 0
             self.cum_pcr += delta
             self.last_pcr = pcr
+            self.own_steps.append(delta)
+            if self.others:
+                self.others.clear()                                   # the clock's PID is alive; rejects don't say so
             self._mark(i, delta)
             self.rate_marks.append((self.pace_at, self.cum_pcr))
             rm = self.rate_marks
@@ -749,6 +771,41 @@ class TsParser:
                 self.last_pcr = pcr                                   # sample: re-anchor on the live values
                 self.reject_run = 0
                 self._mark(i)
+
+    def _moved_to(self, pid, pcr):
+        """A PCR on another PID than the clock's: whether the clock moves there.
+        It moves when a change in the PMT names that PID, once: a PMT that goes
+        on naming a PID the clock has left is no reason to go back, and going
+        back and forth between a sparse PCR the PMT names and a dense one ran
+        the release fast. It also moves when the clock's PID has sent no PCR
+        the chain took while this one ran a clock (steps of at most
+        PCR_RUN_STEP_MAX_S) for PCR_SILENT_STEPS of the clock's own recent
+        steps, at least PCR_SILENT_MIN_S: a move the PMT doesn't announce, or a
+        clock PID that only sends garbage. A stray PCR, a jump, or PCRs alongside
+        the clock's own move nothing. The new chain starts as one after a
+        reconnect: no content counted for the seam, its bytes at the byte rate."""
+        if pid == self.pcr_target:
+            why = "the PMT names it now"
+            self.pcr_target = None
+        else:
+            last, ran, count = self.others.get(pid, (pcr, 0.0, 0))
+            step = (pcr - last) % TS_WRAP_S
+            if step > PCR_RUN_STEP_MAX_S:
+                ran, count = 0.0, 0                                   # not a running clock: start over
+            else:
+                ran += step
+            self.others[pid] = (pcr, ran, count + 1)
+            bar = max(PCR_SILENT_MIN_S, PCR_SILENT_STEPS * max(self.own_steps, default=0.0))
+            if count < PCR_SILENT_STEPS or ran < bar:
+                return False
+            why = f"no PCR on {self.pcr_pid:#x} for {ran:.1f}s"
+        log(f"pcr clock: moving from PID {self.pcr_pid:#x} to {pid:#x} ({why})", stderr=False)
+        self.pcr_pid = pid
+        self.last_pcr = None
+        self.reject_run = 0
+        self.others.clear()
+        self.own_steps.clear()
+        return True
 
     def _mark(self, i, delta=None):
         """Advance the pacing clock to the PCR packet at i and put a mark there.
@@ -802,26 +859,41 @@ class TsParser:
                     return
                 if pid == 0:
                     self._pat(bytes(section[:total]))
-                else:
-                    self._pmt(bytes(section[:total]))
+                elif not self._pmt(bytes(section[:total])):
+                    return                                            # not our program's: not a table to keep
                 return True
         self.psi[pid] = section
 
     def _pat(self, section):
         if section[0] != 0x00:
             return
-        for j in range(8, len(section) - 7, 4):
-            if section[j] << 8 | section[j + 1]:
-                pmt_pid = (section[j + 2] & 0x1F) << 8 | section[j + 3]
-                if pmt_pid != self.pmt_pid:
-                    self.psi.pop(self.pmt_pid, None)
-                    self.pmt_pid = pmt_pid
-                return
+        programs = [(section[j] << 8 | section[j + 1], (section[j + 2] & 0x1F) << 8 | section[j + 3])
+                    for j in range(8, len(section) - 7, 4) if section[j] << 8 | section[j + 1]]
+        if programs:
+            program, pmt_pid = programs[0]
+            if pmt_pid != self.pmt_pid:
+                self.psi.pop(self.pmt_pid, None)
+                self.pmt_pid = pmt_pid
+            # Only a stream of several programs needs telling their PMTs apart, and
+            # a single program's PMT may carry another number than its PAT entry.
+            self.program = program if len(programs) > 1 else None
 
     def _pmt(self, section):
+        """Our program's PMT: True when it was one."""
         stop = len(section) - 4
         if section[0] != 0x02 or stop < 12:
-            return
+            return False
+        if self.program is not None and section[3] << 8 | section[4] != self.program:
+            return False                                              # another program's PMT on the same PID
+        pcr_pid = (section[8] & 0x1F) << 8 | section[9]
+        pcr_pid = None if pcr_pid == 0x1FFF else pcr_pid              # 0x1FFF: the program carries no PCR
+        # A change counts once two sections in a row carry it: PMTs that keep
+        # naming one PID and then the other (two muxers, an injected PMT) would
+        # otherwise move the clock at every section.
+        before, self.pmt_last_pcr = self.pmt_last_pcr, pcr_pid
+        if pcr_pid != self.pmt_pcr_pid and pcr_pid == before:
+            self.pmt_pcr_pid = pcr_pid
+            self.pcr_target = pcr_pid if pcr_pid != self.pcr_pid else None
         j = 12 + ((section[10] & 0x0F) << 8 | section[11])
         video = audio = None
         while j + 5 <= stop:
@@ -836,6 +908,7 @@ class TsParser:
         with self.holes_lock:
             self.video.adopt(video)
             self.audio.adopt(audio)
+        return True
 
     def _pes(self, buf_, start, end, track, pusi):
         if pusi:

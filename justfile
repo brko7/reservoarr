@@ -34,6 +34,7 @@ syntax:
     @{{py}} -m py_compile tools/cdn_sim.py
     @{{py}} -m py_compile tools/parsecheck.py
     @{{py}} -m py_compile tools/make_corrupt_ts.py
+    @{{py}} -m py_compile tools/make_pcr_move_ts.py
     @echo "syntax OK"
 
 # Assert pyproject.toml, plugin/plugin.json, plugin/plugin.py all carry the
