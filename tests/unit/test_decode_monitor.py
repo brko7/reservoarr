@@ -141,15 +141,15 @@ def test_full_queue_drops_without_blocking_and_marks_the_gap(tmp_path):
     m.q.get_nowait()
     m.feed(b"after")
     items = [m.q.get_nowait() for _ in range(resv.DECODE_QUEUE_CHUNKS)]
-    assert [gap for _, gap in items] == [False] * (resv.DECODE_QUEUE_CHUNKS - 1) + [True]
+    assert [gap for _, gap, _ in items] == [False] * (resv.DECODE_QUEUE_CHUNKS - 1) + [True]
 
 
 def test_quiet_starts_when_the_writer_reaches_the_gap(tmp_path):
     resv = load(tmp_path)
     m = resv.DecodeMonitor(now=-1e9)
     m.proc = FakeProc()
-    m.q.put((b"before", False))
-    m.q.put((b"after", True))
+    m.q.put((b"before", False, 0.0))
+    m.q.put((b"after", True, 0.0))
     m.q.put(None)
     before = time.monotonic()
     m._writer()
@@ -162,7 +162,7 @@ def test_writer_finishes_partial_writes(tmp_path):
     m = resv.DecodeMonitor()
     m.proc = FakeProc(max_write=100)
     data = bytes(range(256)) * 188 * 2
-    m.q.put((data, False))
+    m.q.put((data, False, 0.0))
     m.q.put(None)
     m._writer()
     assert m.proc.stdin.data == data and m.proc.stdin.closed
@@ -172,7 +172,7 @@ def test_writer_marks_a_broken_pipe_dead(tmp_path):
     resv = load(tmp_path)
     m = resv.DecodeMonitor()
     m.proc = FakeProc(broken=True)
-    m.q.put((b"x" * 188, False))
+    m.q.put((b"x" * 188, False, 0.0))
     m._writer()
     assert m.dead.is_set()
     m.feed(b"x" * 188)
@@ -195,7 +195,7 @@ def test_pump_feeds_the_copy_exactly_what_ffmpeg_gets(tmp_path):
     assert copied == ff.stdin.getvalue() == b"\x47" * 188 + data
 
 
-def test_stats_window_logs_raw_error_count_when_nonzero(tmp_path):
+def test_stats_window_logs_errors_and_drops_when_either_is_nonzero(tmp_path):
     resv = load(tmp_path)
     stream = resv.Stream("http://offline/x", "ua")
     stream.decode = resv.DecodeMonitor(now=time.monotonic())
@@ -205,8 +205,44 @@ def test_stats_window_logs_raw_error_count_when_nonzero(tmp_path):
     stream.decode.observe(FRAME, time.monotonic())                  # inside the grace: still raw-counted
     stream.decode.observe(MB, time.monotonic())
     stream.report(pacer.measure(0), 0.0, pacer.behind(), pacer.drift())
-    assert "decode monitor: 2 decoder error lines this window" in log_text(tmp_path)
-    assert stream.decode.take_window_errors() == 0
+    assert "decode monitor: 2 decoder error lines, 0 chunks dropped this window" in log_text(tmp_path)
+    for _ in range(resv.DECODE_QUEUE_CHUNKS + 3):
+        stream.decode.feed(b"\x47" * 188)                             # no analyzer draining it
+    stream.report(pacer.measure(0), 0.0, pacer.behind(), pacer.drift())
+    assert "decode monitor: 0 decoder error lines, 3 chunks dropped this window" in log_text(tmp_path)
+    assert stream.decode.take_window() == (0, 0)
+    assert stream.decode.dropped == 3                               # the closing line keeps the total
+
+
+def test_queue_holds_the_default_head_start_at_39_mbps(tmp_path):
+    """It goes out unpaced: a smaller queue drops chunks on a healthy tune."""
+    resv = load(tmp_path)
+    assert resv.DECODE_QUEUE_CHUNKS * resv.PACE_SLICE >= 5.0 * 39e6 / 8
+
+
+def test_an_analyzer_too_far_behind_drops_before_the_queue_is_full(tmp_path, monkeypatch):
+    """At 4 Mbps a full queue is 49s of content: its lines came that late."""
+    resv = load(tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr(resv.time, "monotonic", lambda: clock[0])
+    m = resv.DecodeMonitor()
+    m.feed(b"a")
+    clock[0] += resv.DECODE_BEHIND_MAX_S
+    m.feed(b"b")
+    assert m.dropped == 0
+    clock[0] += 0.1
+    m.feed(b"c")
+    assert m.dropped == m.win_dropped == 1
+    m.q.get_nowait()                                                # the analyzer moves on
+    m.feed(b"d")
+    assert m.dropped == 1
+    assert [(d, gap) for d, gap, _ in m.q.queue] == [(b"b", False), (b"d", True)]
+    while not m.q.empty():
+        m.q.get_nowait()
+    clock[0] += 60                                                  # a dry spell: an empty queue is not behind
+    m.feed(b"e")
+    m.feed(b"f")
+    assert m.dropped == 1
 
 
 def test_analyzer_errors_reach_a_would_fire_line_with_context(tmp_path):

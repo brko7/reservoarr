@@ -203,7 +203,7 @@ def run_pipeline(
                 wall = time.time() - t0
                 exited_by_itself = True
             except subprocess.TimeoutExpired:
-                resv.terminate()                                      # what Dispatcharr sends
+                resv.terminate()                                      # not Dispatcharr's SIGKILL: ffmpeg flushes its output
                 try:
                     # Its own shutdown may take ffmpeg's 5s wait plus the 2s
                     # relay drain: past that, something is stuck.

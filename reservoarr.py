@@ -29,8 +29,10 @@ stderr -> Dispatcharr's transcode logger (INFO only for lines containing
           stream/input/output/video/audio; everything else lands at DEBUG)
 stats  -> /data/scripts/logs/delaybuf.log
 
-Dispatcharr stops the channel by signalling THIS pid only: on SIGTERM we
-reap ffmpeg; on SIGKILL the broken pipes make ffmpeg exit on its own.
+Dispatcharr stops the channel with SIGKILL, to the whole process group since
+0.32.0 and to this pid alone before, where the broken pipes make ffmpeg exit on
+its own. Nothing here runs at a stop, so whatever a log has to show is written
+while the stream plays. On SIGTERM we reap ffmpeg and write the closing lines.
 
 Layout: a Stream owns one tune. Its Upstream (fetcher thread) cuts each
 connection into whole TS packets (PacketAligner), passes them through the
@@ -286,7 +288,8 @@ DECODE_BURST_MAX_S = 10.0                                             # ...up to
 DECODE_WINDOW_S = 60.0
 DECODE_BURSTS = 3
 DECODE_DROP_QUIET_S = 5.0                                             # a dropped copy chunk breaks the analyzer's own decode
-DECODE_QUEUE_CHUNKS = 64
+DECODE_QUEUE_CHUNKS = 2048                                            # of PACE_SLICE, ~25MB: the default 5s head start, unpaced, up to ~39 Mbps
+DECODE_BEHIND_MAX_S = 10.0                                            # ...and no chunk is queued behind one older than this
 DECODE_NICE = 10                                                      # the analyzer yields the CPU to ffmpeg and the pacer
 DECODE_CMD = [
     FFMPEG_BIN, "-hide_banner", "-nostats", "-loglevel", "repeat+warning",   # repeat: no "Last message repeated N times"
@@ -1970,7 +1973,8 @@ class DecodeMonitor:
     send a TS that is clean at the packet layer (no CC or sync errors, full
     rate) while the picture inside is damaged; only a decoder sees that.
     The copy never holds up the stream: feed() drops a chunk when the queue is
-    full, and the analyzer's errors right after it reaches the hole are not
+    full or the analyzer DECODE_BEHIND_MAX_S behind, which keeps its lines near
+    the stats they are read against at any bitrate, and the analyzer's errors right after it reaches the hole are not
     counted. An analyzer that exits on its own is logged and the copy stops
     for the rest of the tune."""
 
@@ -1986,6 +1990,7 @@ class DecodeMonitor:
         self.dropped = 0
         self.gap = False                                              # a chunk was dropped since the last one queued
         self.win_errors = 0                                           # raw error lines since the last stats line
+        self.win_dropped = 0                                          # chunks dropped since then; feed() and report() share a thread
         self.win_lock = threading.Lock()
         self.q = queue.Queue(maxsize=DECODE_QUEUE_CHUNKS)
         self.proc = None
@@ -2023,10 +2028,12 @@ class DecodeMonitor:
         self.fired += 1
         return detail
 
-    def take_window_errors(self):
+    def take_window(self):
+        """(error lines, chunks dropped) since the last call."""
         with self.win_lock:
-            n, self.win_errors = self.win_errors, 0
-        return n
+            errors, self.win_errors = self.win_errors, 0
+        dropped, self.win_dropped = self.win_dropped, 0
+        return errors, dropped
 
     def start(self):
         try:
@@ -2052,11 +2059,19 @@ class DecodeMonitor:
     def feed(self, data):
         if self.dead.is_set():
             return
+        now = time.monotonic()
         try:
-            self.q.put_nowait((data, self.gap))
+            behind = now - self.q.queue[0][2]                         # only _writer removes: at worst it just took this one
+        except IndexError:
+            behind = 0.0
+        try:
+            if behind > DECODE_BEHIND_MAX_S:
+                raise queue.Full
+            self.q.put_nowait((data, self.gap, now))
             self.gap = False
         except queue.Full:
             self.dropped += 1
+            self.win_dropped += 1
             self.gap = True
 
     def _writer(self):
@@ -2065,7 +2080,7 @@ class DecodeMonitor:
                 item = self.q.get()
                 if item is None:
                     break
-                data, after_gap = item
+                data, after_gap, _ = item
                 if after_gap:
                     # The analyzer reaches the hole only now, up to a full queue
                     # after the drop: its errors from here are the drop's.
@@ -2369,9 +2384,12 @@ class Stream:
             f"drift={round(drift, 1) + 0.0:+.1f}s",                   # + 0.0: no "-0.0"
             stderr=False)
         if self.decode:
-            n = self.decode.take_window_errors()
-            if n:
-                log(f"decode monitor: {n} decoder error lines this window", stderr=False)
+            # Drops too, and here: the closing line is lost to Dispatcharr's
+            # SIGKILL, and a hole makes the analyzer print errors of its own.
+            errors, dropped = self.decode.take_window()
+            if errors or dropped:
+                log(f"decode monitor: {errors} decoder error lines, {dropped} chunks dropped this window",
+                    stderr=False)
         detail = self.detector.window(p.cc_errors, p.sync_losses, res.in_total)
         if detail:
             if TS_RECONNECT:
