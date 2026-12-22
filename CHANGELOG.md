@@ -2,7 +2,7 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
-## [6.12.3] — unreleased
+## [6.12.3] — 2026-12-22
 
 `RESV_DECODE_MONITOR=1` says when its analyzer falls behind, and no longer does at the start of a healthy tune ([@PilaScat](https://github.com/PilaScat), [#85](https://github.com/brko7/reservoarr/issues/85)). With it unset nothing changes. No new tunables.
 
