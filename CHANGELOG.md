@@ -2,6 +2,16 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.12.3] — unreleased
+
+`RESV_DECODE_MONITOR=1` says when its analyzer falls behind, and no longer does at the start of a healthy tune ([@PilaScat](https://github.com/PilaScat), [#85](https://github.com/brko7/reservoarr/issues/85)). With it unset nothing changes. No new tunables.
+
+- **The problem.** The chunks dropped because the analyzer fell behind were only on the closing line, and Dispatcharr stops a channel with SIGKILL (to the whole process group since 0.32.0, to our pid before; read in its source back to 0.20.0), so that line was never written. An analyzer that stood still looked like a clean stream. One that kept falling behind looked like a damaged one: a hole in the copy makes the decoder print errors. Part of it was ours: the queue held 64 slices of 12KB, ~770KB, and the 5s head start goes out unpaced, 2.6MB of it at 4 Mbps. A clean 24 Mbps clip logged 19 decoder error lines in its first window, next to 1,020 dropped chunks.
+
+- **The change.** The per-window line has both, `decode monitor: N decoder error lines, N chunks dropped this window`, and is written when either is above 0. **The wording changed**, for anyone who greps it. The queue holds 2048 slices, ~25MB: the default 5s head start of a channel up to ~39 Mbps. It fills only while the analyzer is behind. New: a chunk is also dropped once the analyzer is 10s behind. By size alone, 49s of a 4 Mbps channel would have fitted, with no drop in the log until then and a would-fire that late. The closing line is as before. The docs no longer say Dispatcharr stops a channel with SIGTERM.
+
+- **Tests.** Unit (525 → 527): the line comes with errors alone and with drops alone, and each window starts from 0; the queue has room for a 5s head start at 39 Mbps; an analyzer 10s behind drops chunks and stops dropping once it has moved on, and a dry spell is not taken for one. Each fails with its rule taken out. Through `cdn_sim`, reservoarr and ffmpeg 9.0.2, ended with SIGKILL to the process group: with the analyzer paused, the drops are in the log; clean clips at 4 and 24 Mbps, no drops and no decoder errors. Not tested on a real Dispatcharr.
+
 ## [6.12.2] — 2026-12-09
 
 A dry spell in the middle of a payback no longer costs the player those seconds for the rest of the tune ([@sm0keb0x](https://github.com/sm0keb0x), [discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Pacing is otherwise unchanged, and so is the ffmpeg command. No new tunables.

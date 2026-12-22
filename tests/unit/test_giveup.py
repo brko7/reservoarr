@@ -37,7 +37,7 @@ def forbidden(*_args, **_kwargs):
 def run(resv, stream, monkeypatch):
     """Run the real fetcher against scripted upstream answers. Returns the
     number of upstream attempts and the backoff sleeps it took; `stop_after`
-    ends the loop the way Dispatcharr's SIGTERM would."""
+    ends the loop the way a SIGTERM would."""
     def go(answers, giveup, stop_after=None):
         resv.GIVEUP_TRIES = giveup
         attempts = []
