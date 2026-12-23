@@ -15,12 +15,15 @@ file over HTTP with the IPTorrents-IPTV delivery shape:
 - optional one-shot forced EOF mid-test (exercises the reconnect path)
 - OUTAGES: windows where connections are dropped and new ones answered HTTP 500
 - optional CC-corruption injection in served packets (exercises detector #5)
+- --clip N: no live edge at all. Every connection gets the capture from its
+  first byte, at its byte rate, N times over, and then an EOF: a provider's
+  "channel offline" notice
 
 Usage:
     cdn_sim.py <capture.ts> <rate_bytes_per_s> [--port N] [--front S] [--pcr]
                [--stall START:DURATION ...] [--freeze START:DURATION ...]
                [--down START:DURATION ...] [--eof-at S]
-               [--corrupt-from S --corrupt-rate N]
+               [--corrupt-from S --corrupt-rate N] [--clip N]
 
 The defaults reproduce the v6.1 e2e shape (12s stall absorbed, 30s trips #4,
 forced EOF at 120s). Tests pass explicit flags.
@@ -94,6 +97,9 @@ def main():
                     help="start CC-field corruption at this edge-clock time (0 = off; below `front` = from first byte)")
     ap.add_argument("--corrupt-rate", type=int, default=5,
                     help="how many packets per 15s to corrupt (matches real-incident rate)")
+    ap.add_argument("--clip", type=int, default=0, metavar="N",
+                    help="serve the whole capture N times from its start on every connection, then EOF; "
+                         "the edge options do not apply")
     args = ap.parse_args()
 
     with open(args.capture, "rb") as f:
@@ -175,6 +181,17 @@ def main():
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")    # CDN mislabels TS; client must not care
             self.end_headers()
+            if args.clip:
+                print(f"client connect t={time.time() - t0:.0f}s clip x{args.clip}", flush=True)
+                start, sent = time.time(), 0
+                with contextlib.suppress(OSError):
+                    while sent < len(data) * args.clip:
+                        pos = sent % len(data)
+                        n = min(len(data) - pos, max(int((time.time() - start) * rate) - sent, 0), 65536)
+                        self.wfile.write(bytes(data[pos:pos + n]))
+                        sent += n
+                        time.sleep(0.05)
+                return
             if edge() >= len(data):
                 print(f"connect after exhaustion t={time.time() - t0:.0f}s -> empty", flush=True)
                 return

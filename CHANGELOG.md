@@ -2,6 +2,22 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.13.0] — 2026-12-23
+
+The log says when the provider sends a looping notice instead of the channel, and `RESV_DECODE_MONITOR` sees HEVC. Log-only: what reaches the player does not change. No new tunables.
+
+- **A provider's notice is named.** A channel that is down, or over the connection limit, is often answered with a short clip on repeat. It is a valid stream, so it passed for a healthy channel, and its seams for corruption. Going back over one install's log from June to September 2026: every `corrupt-loop` reconnect on 6.2.1 and later, 16 of them, was the same 10s clip, with the same `dts=1024920` on seven channels. So were 27 of the 43 `would-fire: TS corruption` lines. The other 16 were stretches of the channel sent twice; none was damaged packets. The new line, `upstream is repeating itself`, comes when the first ~32KB after a restart are the same bytes for the third time, over at least 40s: about 40s into a tune with a 10s clip, once. The PCR alone would not do, since an encoder started for each connection begins at the same PCR every time. It only reports. Switching to the next stream takes a way to ask Dispatcharr for it, which it doesn't have.
+
+- **The #5 detector stays log-only, now on evidence.** That log answers what arming was waiting for ([INVARIANTS.md](docs/INVARIANTS.md) #8): a reconnect would have dropped the cushion 43 times and fixed nothing.
+
+- **`pcr_back` counts jumps.** Every PCR between a jump back and the re-anchor is behind the last one taken, and each was counted and logged: 26 lines and `pcr_back=26` for one jump. It is one of each now. In older logs, 26 is one jump of a few seconds or more.
+
+- **`RESV_DECODE_MONITOR=1` covers HEVC** ([#64](https://github.com/brko7/reservoarr/issues/64), [discussion #84](https://github.com/brko7/reservoarr/discussions/84)). ffmpeg flags no HEVC picture as corrupt; it says it skipped a NAL unit it could not decode, and those lines count now. Damaged with whole TS packets lost, or their payload zeroed, a 720p clip fires; with a few bits flipped it mostly decodes without a word and does not.
+
+- **Docs for Dispatcharr 0.35.0.** Its "Advanced stream analysis" is on by default in a stable release now, and it switches a channel that is fed below realtime. The README and TUNABLES still suggested `RESV_FLOOR=0.97` for Plex on a short cushion: 6s of Buffer Budget last about 200s of that ([discussion #84](https://github.com/brko7/reservoarr/discussions/84)). At the defaults the budget stays full, checked with the tracker code of 0.35.0 and of dev (`8b30211a`) on reservoarr's output.
+
+- **Tests.** Unit (527 → 544): the clip twice per connection, looped inside one, and with its seam flagged as a discontinuity, once per tune; no line for a live channel that rewinds, an encoder started per connection, quick reconnects to one segment, or a channel looping an episode; one jump counts once, also behind a garbage PCR; the HEVC lines. Each fails with its rule taken out. e2e: a 10s clip served by `cdn_sim --clip 2` through the real ffmpeg. Not tested on a real provider or a real Dispatcharr.
+
 ## [6.12.3] — 2026-12-22
 
 `RESV_DECODE_MONITOR=1` says when its analyzer falls behind, and no longer does at the start of a healthy tune ([@PilaScat](https://github.com/PilaScat), [#85](https://github.com/brko7/reservoarr/issues/85)). With it unset nothing changes. No new tunables.

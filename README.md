@@ -157,10 +157,10 @@ With no backup stream, the next process waits for the provider to come back. A s
 
 ### "Dispatcharr's Buffer Budget drains and the channel switches, while the log looks healthy"
 
-Dispatcharr's dev builds have "Experimental ingest buffer detection" (Settings → Proxy, on by default). It takes every second the stream falls behind realtime off the channel's Buffer Budget (New Client Buffer, 6s by default), marks the channel buffering after a second at 0, and switches to the next stream after Buffering Timeout.
+Dispatcharr 0.35.0 and later have "Advanced stream analysis" (Settings → Proxy, on by default; dev builds before that called it "Experimental ingest buffer detection"). It takes every second the stream falls behind realtime off the channel's Buffer Budget (New Client Buffer, 6s by default), marks the channel buffering after a second at 0, and switches to the next stream after Buffering Timeout.
 
 1. **Before 6.10.0, every dry spell over 2s.** When the provider stalled for longer than the cushion, the reservoir ran dry, and the provider's catch-up burst then refilled the cushion instead of reaching the player. `cushion=` looked healthy again while the player, and the budget, stayed that many seconds behind for good, until the channel switched ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Look for `dry=` above `0.0s` on the lines around a drop; the cushion has often refilled by the next line. Update: 6.10.0 pays those seconds back (`owed=` on the stats line, [docs/TELEMETRY.md](docs/TELEMETRY.md)). 6.12.2 also keeps them when the reservoir runs dry again in the middle of paying them back, where 6.10.0 to 6.12.1 gave them up for the rest of the tune.
-2. **`RESV_FLOOR` under `1.0`.** The floor feeds the stream below realtime on purpose, which drains the budget: at `0.97`, all 6s in about 200s. Remove it.
+2. **`RESV_FLOOR` under `1.0`.** The floor feeds the stream below realtime on purpose, which drains the budget: at `0.97`, all 6s in about 200s, and the channel switches with nothing wrong with the stream ([discussion #84](https://github.com/brko7/reservoarr/discussions/84)). Remove it.
 3. **6.6.0 to 6.10.0, on channels with large keyframes.** The release ran 1–5% slower than realtime all the time, so the budget trickled down at a steady rate, all 6s in about 10 minutes at 1%, with `dry=0.0s` and `owed=0.0s` on every line and the cushion slowly growing ([discussion #46](https://github.com/brko7/reservoarr/discussions/46)). Update: 6.10.1 releases at realtime whatever the size of the keyframes.
 4. If none of these fits, please open an issue with the stats lines around a drop and Dispatcharr's `channel_buffering` event. `drift=` (6.10.1) is the field to look at: if it holds, the time is lost after reservoarr; if it falls steadily, [docs/TELEMETRY.md](docs/TELEMETRY.md) says when that means reservoarr is too slow.
 
@@ -170,7 +170,7 @@ Dispatcharr's dev builds have "Experimental ingest buffer detection" (Settings �
 
 1. **Source is bitrate-degraded.** Compare `crate=` (PCR content rate) to your channel's nominal rate. If `crate` is well under (e.g. a "5 Mbps" HD channel showing `crate=2 Mbps`), the CDN is throttling and the front-load burst doesn't contain 30s of content. **Nothing to fix in reservoarr; talk to your provider.**
 2. **Cushion is stuck on `(byte)` source.** The PCR clock never locked. Check `pcrrej=`; if it's climbing every window, the stream's PCR samples are unparseable. Try `tools/parsecheck.py` on a captured upstream to confirm.
-3. **The CDN front-loads less than the target.** Since 6.5.0 reservoarr never feeds the player below realtime (`RESV_FLOOR=1.0`), so the cushion holds what the CDN front-loads, minus the `RESV_HEADSTART_S` (5s) that goes straight to the player, and what its catch-up bursts bring after a gap (after one that ran the reservoir dry, minus what the player is paid back): a CDN that front-loads 10s leaves 5s. On Plex, `RESV_FLOOR=0.97` builds the rest by feeding Plex ~3% under realtime until the target is reached; that deficit comes out of the client's buffer, so read the next entry first.
+3. **The CDN front-loads less than the target.** Since 6.5.0 reservoarr never feeds the player below realtime (`RESV_FLOOR=1.0`), so the cushion holds what the CDN front-loads, minus the `RESV_HEADSTART_S` (5s) that goes straight to the player, and what its catch-up bursts bring after a gap (after one that ran the reservoir dry, minus what the player is paid back): a CDN that front-loads 10s leaves 5s. **On Dispatcharr 0.35.0 or later leave it at that.** `RESV_FLOOR=0.97` builds the rest by feeding Plex ~3% under realtime until the target is reached, and "Advanced stream analysis" (on by default) switches the channel to its next stream after about 200s of that. On older versions, or with that setting off, the deficit comes out of the client's buffer, so read the next entry first.
 
 ### "Micro-stutters every so often, the log looks healthy"
 
@@ -197,10 +197,17 @@ Before 6.11.0, on tunes where ffmpeg found the video headers (SPS/PPS) right at 
 
 ### "ccerr or sync errors keep climbing"
 
-CC (continuity counter) errors flag genuine TS-packet damage. Some sources have a low baseline (1–2 per stats window); a sustained burst (≥3/window for multiple consecutive windows) is real corruption.
+CC (continuity counter) errors mean the packets don't follow on from each other. Some sources have a low baseline (1–2 per stats window). A steady climb, with `would-fire: TS corruption detected` lines, has three causes, and the lines around it tell them apart:
 
-1. If `ccerr` ramps up *with* audio/video desync: corruption is hitting decoded content. Watch for `would-fire: TS corruption detected` lines — that's the ingest-side detector picking it up.
-2. **The `#5` detector ships in log-only mode by default** (`RESV_TS_RECONNECT=0`). To arm it: add `RESV_TS_RECONNECT=1` to the profile parameters (see [where settings go](docs/TUNABLES.md#where-settings-go); container variables are ignored). The script will then force a reconnect + buffer flush when corruption sustains; see CHANGELOG v6.1.0 for the arming-test recipe and the open question about source-wide vs. edge-specific corruption.
+1. **`upstream is repeating itself` (6.13.0):** the provider is not sending the channel, but a short clip on a loop. See the next entry.
+2. **`pcr backward jump` lines, `pcr_back` climbing by one each time:** the provider sends a stretch of the channel twice. Every jump adds about 5 `ccerr` and 26 `pcrrej`, viewers see a scene again, and the cushion grows. The packets are fine and nothing downstream can fix the feed; it usually passes. Use a backup stream if it doesn't.
+3. **Neither:** packets are missing or damaged on the way to you, which shows as blocks, frozen pictures or audio dropouts. If it follows one `edge=`, `RESV_TS_RECONNECT=1` makes reservoarr reconnect and drop the buffer when it lasts (see [where settings go](docs/TUNABLES.md#where-settings-go); container variables are ignored). It is off by default because in causes 1 and 2 that throws away the cushion for nothing.
+
+### "The channel plays the provider's notice (offline, too many connections)"
+
+Many providers answer for a channel that is down, or over your connection limit, with a short clip on repeat. It is a valid stream, so neither reservoarr nor Dispatcharr sees an outage, and the channel does not switch to its backup. Since 6.13.0 `delaybuf.log` says so once it has seen the clip start three times, about 40s for a 10s clip: `upstream is repeating itself`. Older versions log `corrupt-loop detected` with the same `dts` every time, and `would-fire` lines, instead.
+
+Check that you are not over the provider's connection limit (another player, a recording, a probe), then switch the stream by hand. The line only reports; reservoarr can't ask Dispatcharr for the next stream.
 
 ### "Audio and video drift out of sync"
 
@@ -284,7 +291,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR, and [docs/RELEASING.
 
 | Path | Purpose |
 |---|---|
-| `tools/cdn_sim.py` | HTTP server that replays a TS file with the IPTorrents-IPTV delivery shape: front-load burst, stall windows, forced EOF, CC-field corruption injection. |
+| `tools/cdn_sim.py` | HTTP server that replays a TS file with the IPTorrents-IPTV delivery shape: front-load burst, stall windows, forced EOF, CC-field corruption injection, or a provider's looping notice (`--clip`). |
 | `tools/make_synth_ts.sh` | Generates the deterministic synthetic MPEG-TS fixture (testsrc2 + sine → H.264 + AC3 with PCR). Used by CI. |
 | `tools/make_vbr_ts.sh`, `tools/make_keyframe_ts.sh` | Generate the fixtures synth.ts cannot stand in for: a bitrate that drops and comes back, and keyframes of ~1.6s of the stream's bytes. Used by CI. |
 | `tools/make_corrupt_ts.py` | Standalone CC-corruption generator (alternative to cdn_sim's in-band injection). |

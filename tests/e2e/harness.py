@@ -124,6 +124,7 @@ def run_pipeline(
     log_dir: Path | None = None,
     extra_env: dict[str, str] | None = None,
     claim_exit_first: bool = False,
+    clip: int = 0,
 ) -> Run:
     """Run cdn_sim + reservoarr.py for duration_s seconds; return collected
     artifacts. Caller asserts on Run.stats_lines() / Run.log_text() / out_ts.
@@ -151,6 +152,8 @@ def run_pipeline(
         cdn_argv += ["--eof-at", str(eof_at)]
     if corrupt_from is not None:
         cdn_argv += ["--corrupt-from", str(corrupt_from), "--corrupt-rate", str(corrupt_rate)]
+    if clip:
+        cdn_argv += ["--clip", str(clip)]
 
     env = os.environ.copy()
     # Strip any RESV_* tuning from the developer's shell so a stray export
