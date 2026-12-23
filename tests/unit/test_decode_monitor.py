@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RESERVOIR_PATH = REPO_ROOT / "reservoarr.py"
 
@@ -128,6 +130,32 @@ def test_grace_and_other_lines_are_ignored(tmp_path):
     for i in range(5):
         assert m.observe("[mpegts @ 0x1] PES packet size mismatch\n", t + i * 3.0) is None
         assert m.observe(CONCEAL, t + i * 3.0 + 1) is None             # info-level, not part of the rule
+    assert m.errors == 0
+
+
+@pytest.mark.parametrize("line", [
+    "[hevc @ 0x1] Skipping invalid undecodable NALU: 1",
+    '[hevc @ 0x1] Failed to parse header of NALU (type 20): "Invalid data found when processing input". Skipping NALU.',
+    "[hevc @ 0x1] The cu_qp_delta -39 is outside the valid range [-26, 25].",
+    "[hevc @ 0x1] CABAC_MAX_BIN : 7",
+])
+def test_hevc_damage_counts(tmp_path, line):
+    """HEVC frames carry no corrupt flag: ffmpeg 9.0.2 prints these instead."""
+    resv = load(tmp_path)
+    m = resv.DecodeMonitor(now=0.0)
+    t = resv.DECODE_GRACE_S + 1
+    assert [bool(m.observe(line, t + i * 5.0)) for i in range(3)] == [False, False, True]
+
+
+@pytest.mark.parametrize("line", [
+    "[hevc @ 0x1] PPS id out of range: 0",                             # a tune-in or a seam, before the headers
+    "[h264 @ 0x1] top block unavailable for requested intra mode -1",  # an `error while decoding MB` follows
+])
+def test_lines_that_are_not_the_rule_s(tmp_path, line):
+    resv = load(tmp_path)
+    m = resv.DecodeMonitor(now=0.0)
+    for i in range(5):
+        assert m.observe(line, resv.DECODE_GRACE_S + 1 + i * 5.0) is None
     assert m.errors == 0
 
 

@@ -213,6 +213,18 @@ TS_WRAP_S = (1 << 33) / 90000.0                                       # PCR base
 VIDEO_STREAM_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x42, 0xEA})
 AUDIO_STREAM_TYPES = frozenset({0x03, 0x04, 0x0F, 0x11, 0x81, 0x87})
 AUDIO_DESCRIPTOR_TAGS = frozenset({0x6A, 0x7A, 0x7C})
+# A provider answers for a channel that is down, or over the connection limit,
+# with a short clip on repeat. It is a valid TS at a steady rate, so nothing here
+# called it an outage; its seams read as corruption instead (CC errors, a PCR
+# jump back, the same `Packet corrupt` dts every time). What gives it away: the
+# bytes from the first PCR on are the same at every restart. The PCR alone does
+# not: an encoder started for each connection begins at the same one every time.
+# A live edge can resend its newest segments to a quick reconnect, hence the span.
+CLIP_SAMPLE_BYTES = 188 * 174                                         # ~32KB from a restart's first PCR packet
+CLIP_TIMES = 3                                                        # the same sample this many times...
+CLIP_SPAN_S = 40.0                                                    # ...over at least this long
+CLIP_GAP_S = 120.0                                                    # ...each this soon after the last: a channel that loops an episode is no clip
+CLIP_KEEP = 64                                                        # restarts remembered
 STREAM_HOLE_S = 0.5
 TRACK_MISSING_AFTER_S = 5.0
 PSI_MAX_BYTES = 1024
@@ -280,8 +292,13 @@ FFMPEG_CMD = [
 DECODE_MONITOR = os.getenv("RESV_DECODE_MONITOR", "0") == "1"
 # Warning-level lines: the H.264 slice decoder's per-MB error, and the per-frame
 # corrupt flag (H.264, MPEG-2). error_resilience's "concealing N DC ..." is
-# info-level, so it never reaches this analyzer.
-DECODE_ERROR_RE = re.compile(r"corrupt decoded frame|error while decoding MB")
+# info-level, so it never reaches this analyzer. The HEVC decoder sets no such
+# flag: it says it skipped a NAL unit it could not decode, or names the value it
+# choked on. It says less than H.264's: flipped bits often decode without a word.
+# The NALU header line comes from the NAL splitter H.264 and HEVC share.
+DECODE_ERROR_RE = re.compile(r"corrupt decoded frame|error while decoding MB"
+                             r"|Skipping invalid undecodable NALU|Failed to parse header of NALU"
+                             r"|cu_qp_delta -?\d+ is outside|CABAC_MAX_BIN")
 DECODE_GRACE_S = 20.0                                                 # tune-in: first GOP decodes from mid-stream
 DECODE_BURST_GAP_S = 2.0                                              # error lines closer than this are one burst
 DECODE_BURST_MAX_S = 10.0                                             # ...up to this long: errors that never stop open a new one
@@ -673,6 +690,8 @@ class TsParser:
         self.video = TrackHoles()
         self.audio = TrackHoles()
         self.holes_lock = threading.Lock()
+        self.restarts = {}                                            # sample digest -> (first seen, last seen, times), latest last
+        self.clip = False                                             # the upstream was found to repeat a clip
         self.on_reconnect()
 
     def on_reconnect(self):
@@ -691,6 +710,8 @@ class TsParser:
         self.video.last = self.audio.last = None
         self.video.head = self.audio.head = None
         self.psi = {}
+        self.sample = None                                            # packets since a restart, until CLIP_SAMPLE_BYTES
+        self.rewound = False                                          # the last PCR was already behind last_pcr
 
     def feed(self, data):
         self.base = self.fed - len(self.carry)                       # stream offset of buf_[0]
@@ -728,6 +749,11 @@ class TsParser:
                 disc = True                                           # discontinuity_indicator: CC jump legal
             if aflen >= 7 and buf_[i + 5] & 0x10:                     # PCR_flag
                 self._pcr(buf_, i, pid, disc)
+        if self.sample is not None:
+            self.sample += buf_[i:i + 188]
+            if len(self.sample) >= CLIP_SAMPLE_BYTES:
+                self._restarted(hashlib.sha256(self.sample).digest(), time.monotonic())
+                self.sample = None
         if disc and pid in (self.pcr_pid, self.video.pid, self.audio.pid):
             self.video.pending_disc = self.audio.pending_disc = True
         if afc & 0x1:
@@ -771,19 +797,26 @@ class TsParser:
             return                                                    # one clock only
         if self.last_pcr is None:
             self.last_pcr = pcr
+            self._watch_restart()
             self._mark(i)
             return
         if pcr == self.last_pcr:                                      # duplicate packet (legal): not garbage
             return
+        raw = pcr - self.last_pcr                                     # signed: small negatives = real rewind
         if disc:
+            if -TS_WRAP_S / 2 < raw < -0.5:
+                self._watch_restart()                                 # a loop that flags its own seam
             self.pcr_disc += 1
             self.last_pcr = pcr                                       # legal jump: re-anchor, no cum advance
             self.others.clear()
             self._mark(i)
             return
-        raw = pcr - self.last_pcr                                     # signed: small negatives = real rewind,
-        if -TS_WRAP_S / 2 < raw < -0.5:                               # large negatives = wrap aliasing (ignore)
+        rewound, self.rewound = self.rewound, -TS_WRAP_S / 2 < raw < -0.5   # large negatives = wrap aliasing (ignore)
+        # Once per jump: every PCR up to the re-anchor is behind last_pcr too,
+        # and each used to be counted and logged, 26 for one jump.
+        if self.rewound and not rewound:
             self.pcr_back += 1
+            self._watch_restart()
             log(f"pcr backward jump: {raw:.1f}s "
                 f"(last={self.last_pcr:.1f} cur={pcr:.1f})", stderr=False)
         delta = (pcr - self.last_pcr) % TS_WRAP_S
@@ -806,6 +839,26 @@ class TsParser:
                 self.last_pcr = pcr                                   # sample: re-anchor on the live values
                 self.reject_run = 0
                 self._mark(i)
+
+    def _watch_restart(self):
+        """The stream starts here, or starts over: sample it, from this packet on."""
+        if not self.clip:
+            self.sample = bytearray()
+
+    def _restarted(self, digest, now):
+        """One restart's sample. Log-only, once per tune: the upstream repeats itself."""
+        first, last, times = self.restarts.pop(digest, (now, now, 0))
+        if now - last > CLIP_GAP_S:
+            first, times = now, 0
+        times += 1
+        self.restarts[digest] = (first, now, times)
+        if len(self.restarts) > CLIP_KEEP:
+            del self.restarts[next(iter(self.restarts))]
+        if times >= CLIP_TIMES and now - first >= CLIP_SPAN_S:
+            self.clip = True
+            log(f"upstream is repeating itself: the same video from the same start, {times} times in {now - first:.0f}s. "
+                f"Likely a provider notice on a loop (channel offline, too many connections), "
+                f"or an edge stuck on old content")
 
     def _moved_to(self, pid, pcr, i):
         """A PCR on another PID than the clock's: whether the clock moves there.
